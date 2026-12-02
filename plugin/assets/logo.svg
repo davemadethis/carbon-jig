@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- 10%+ transparent margin around a rounded carbon-fiber clamp & precision guide block -->
+  <rect x="28" y="28" width="200" height="200" rx="40" fill="#14171A" stroke="#38BDF8" stroke-width="8"/>
+  <!-- Subtle woven carbon diagonal accent lines -->
+  <path d="M56 76 L96 36 M56 124 L144 36 M56 172 L192 36 M76 200 L200 76 M124 200 L200 124" stroke="#222831" stroke-width="8" stroke-linecap="round"/>
+  <!-- Precision L-square jig clamp in high-contrast cyan & crisp white -->
+  <path d="M76 76 H180 V108 H108 V180 H76 Z" fill="#F8FAFC"/>
+  <rect x="126" y="126" width="54" height="54" rx="10" fill="#38BDF8"/>
+  <circle cx="92" cy="92" r="7" fill="#14171A"/>
+</svg>

@@ -1,0 +1,20 @@
+{
+  "name": "carbon-jig",
+  "displayName": "Carbon Jig",
+  "version": "1.0.0",
+  "description": "Lightweight deterministic engineering harness, 25/25 coding & testing standards, worktree job isolation, content-addressed gates, and verified firmware skills for Antigravity.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "davemadethis",
+    "url": "https://github.com/davemadethis"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/davemadethis/carbon-jig"
+  },
+  "suggestedPrompts": [
+    "Set up carbon-jig in this repository and map its systems",
+    "Check open jobs and show what step runs next with cjig",
+    "Spec a new task, open an isolated job worktree, and build it"
+  ]
+}

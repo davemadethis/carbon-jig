@@ -1,0 +1,12 @@
+{
+  "name": "carbon-jig",
+  "trunk": "main",
+  "risk": "R0",
+  "archetype": "software",
+  "common": [],
+  "append_files": [],
+  "reserve": {},
+  "derived_files": [],
+  "reference_files": "",
+  "version": 1
+}

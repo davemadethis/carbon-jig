@@ -16,16 +16,18 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
-import ast
 import argparse
 import datetime as dt
-import fcntl
 import shutil
+import unicodedata
+from typing import Any, Callable
+import ast
+import fcntl
 import stat
 import time
 
 # ===== MODULE: core.py =====
-"""Core git, path, hashing, and board state utilities for carbon-jig (cjig)."""
+"""Core git, path, worktree resolution, hashing, and board state utilities for carbon-jig (cjig)."""
 
 
 CJIG_LAYOUT_VERSION = 1
@@ -38,6 +40,22 @@ class CjigError(Exception):
 def die(msg: str, code: int = 2) -> None:
     print(f"cjig: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def loads_strict_json(raw: str, label: str = "JSON") -> Any:
+    """Parse JSON while rejecting duplicate object keys at any nesting depth."""
+    def check_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise CjigError(f"{label}: duplicate JSON key '{k}'")
+            out[k] = v
+        return out
+
+    try:
+        return json.loads(raw, object_pairs_hook=check_pairs)
+    except json.JSONDecodeError as exc:
+        raise CjigError(f"{label}: invalid JSON: {exc}") from exc
 
 
 def run_git(repo: Path, *args: str, check: bool = False, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -71,6 +89,106 @@ def find_git_roots(cwd: Path | None = None) -> tuple[Path, Path, Path]:
     common = Path(p_common.stdout.strip()).resolve()
     main_top = common.parent.resolve()
     return top, main_top, common
+
+
+def file_safe_job_name(name: str) -> str:
+    return name.strip().replace("/", "-")
+
+
+def validate_job_name_for_open(name: str, open_jobs: dict[str, Any]) -> None:
+    clean = name.strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        raise CjigError(f"invalid job name '{name}'")
+    safe = file_safe_job_name(clean)
+    if clean.startswith(("_gate-", "gate-")) or safe.startswith(("_gate-", "gate-")):
+        raise CjigError(
+            f"invalid job name '{name}': '_gate-' and 'gate-' prefixes are reserved for gate scratch checkouts"
+        )
+    for other in open_jobs:
+        if other != clean and file_safe_job_name(other) == safe:
+            raise CjigError(
+                f"cannot open '{name}': safe stem '{safe}' collides with already-open job '{other}'"
+            )
+
+
+def worktrees_root(main_top: Path, config: dict[str, Any] | None = None) -> Path:
+    raw = str((config or {}).get("worktrees_dir", "") or ".cjig/worktrees").strip()
+    cand = Path(raw).expanduser()
+    return cand.resolve() if cand.is_absolute() else (main_top / cand).resolve()
+
+
+def ensure_worktrees_gitignore(wt_root: Path, main_top: Path, *, tracked_init: bool = False) -> None:
+    wt_root.mkdir(parents=True, exist_ok=True)
+    try:
+        rel_root = wt_root.resolve().relative_to(main_top.resolve())
+    except ValueError:
+        return
+    gi = wt_root / ".gitignore"
+    if tracked_init:
+        gi.write_text("*\n!.gitignore\n", encoding="utf-8")
+        return
+    if not gi.exists():
+        gi_rel = (rel_root / ".gitignore").as_posix()
+        is_tracked = run_git(main_top, "ls-files", "--error-unmatch", gi_rel).returncode == 0
+        gi.write_text("*\n!.gitignore\n" if is_tracked else "*\n", encoding="utf-8")
+
+
+def git_worktree_for_branch(main_top: Path, branch: str) -> Path | None:
+    proc = run_git(main_top, "worktree", "list", "--porcelain")
+    if proc.returncode != 0:
+        return None
+    cur_wt: Path | None = None
+    want_ref = f"refs/heads/{branch}"
+    for ln in proc.stdout.splitlines():
+        if ln.startswith("worktree "):
+            cur_wt = Path(ln[len("worktree "):].strip()).resolve()
+        elif ln.startswith("branch ") and cur_wt is not None:
+            ref = ln[len("branch "):].strip()
+            if ref == want_ref and cur_wt != main_top.resolve() and cur_wt.is_dir():
+                return cur_wt
+        elif not ln.strip():
+            cur_wt = None
+    return None
+
+
+def job_worktree_path(
+    main_top: Path,
+    common: Path,
+    job: str,
+    jobs: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Resolve an open job's worktree outside .git/ with jobs.json, git worktree list, and legacy fallback."""
+    jcfg = (jobs or {}).get(job)
+    jdict = jcfg if isinstance(jcfg, dict) else {}
+    branch = str(jdict.get("branch", job))
+    explicit_raw = jdict.get("worktree")
+    explicit_wt: Path | None = None
+    if explicit_raw:
+        ep = Path(str(explicit_raw)).expanduser()
+        explicit_wt = ep.resolve() if ep.is_absolute() else (main_top / ep).resolve()
+        if explicit_wt.is_dir():
+            return explicit_wt
+
+    listed = git_worktree_for_branch(main_top, branch)
+    if listed is not None:
+        return listed
+
+    default_wt = worktrees_root(main_top, config) / file_safe_job_name(job)
+    if default_wt.is_dir():
+        return default_wt
+
+    legacy_wt = common / "cjig" / "worktrees" / job
+    if legacy_wt.is_dir():
+        return legacy_wt
+
+    return explicit_wt or default_wt
+
+
+def gate_worktree_path(main_top: Path, config: dict[str, Any] | None, job: str) -> Path:
+    wt_root = worktrees_root(main_top, config)
+    ensure_worktrees_gitignore(wt_root, main_top, tracked_init=False)
+    return wt_root / f"_gate-{file_safe_job_name(job)}"
 
 
 def current_branch(repo: Path) -> str:
@@ -155,8 +273,7 @@ def is_paperwork_or_doc_path(rel_posix: str, systems_doc: dict[str, Any]) -> boo
         ".cjig/ideas/",
         ".cjig/staging/",
         "docs/",
-    )) or rel_posix in {"CHANGELOG.md", "README.md", ".cjig/process.md"}:
-        # Ensure no system claims this file as executable code
+    )) or rel_posix in {"CHANGELOG.md", "README.md", ".cjig/process.md", ".cjig/roadmap.json"}:
         for cfg in flatten_systems(systems_doc).values():
             if matches_any(rel_posix, cfg.get("code", [])):
                 return False
@@ -165,12 +282,7 @@ def is_paperwork_or_doc_path(rel_posix: str, systems_doc: dict[str, Any]) -> boo
 
 
 def compute_code_hunk_hash(repo: Path, base_ref: str, systems_doc: dict[str, Any]) -> str:
-    """Content hash of all non-paperwork changes between base_ref and HEAD.
-
-    Reviews and gate checks bind to this hash rather than raw commit SHAs so
-    handoff notes, deferred ledgers, doc edits, and clean trunk catch-ups never
-    force redundant re-reviews or full re-checks.
-    """
+    """Content hash of all non-paperwork changes between base_ref and HEAD."""
     mb = run_git(repo, "merge-base", base_ref, "HEAD")
     base = mb.stdout.strip() if mb.returncode == 0 else base_ref
     names_proc = run_git(repo, "diff", "--name-only", base, "HEAD")
@@ -182,7 +294,6 @@ def compute_code_hunk_hash(repo: Path, base_ref: str, systems_doc: dict[str, Any
     h = hashlib.sha256()
     for rel in sorted(code_paths):
         p = run_git(repo, "diff", "--no-ext-diff", "--unified=0", base, "HEAD", "--", rel)
-        # Strip volatile commit/index header lines so identical hunks hash identically across rebases/merges
         stable_lines = [
             ln for ln in p.stdout.splitlines()
             if not ln.startswith(("index ", "@@ "))
@@ -260,6 +371,2719 @@ def touched_systems_for_paths(changed_paths: list[str], systems_doc: dict[str, A
             if t not in tests:
                 tests.append(t)
     return ordered, tests
+
+# ===== MODULE: repos_staging.py =====
+"""Shared ~/.config/jig/repos.json registry, cross-repo staging, and tool feedback loop."""
+
+
+
+KINDS = (
+    "spec",
+    "doc",
+    "decisions",
+    "user-story",
+    "feature-request",
+    "feedback",
+    "roadmap",
+    "pin-bump",
+)
+HEADER_KEYS = (
+    "staged",
+    "target",
+    "kind",
+    "change",
+    "destination",
+    "source",
+    "status",
+)
+VALID_CHANGES = {"new", "update", "append", "amend", "replace"}
+PROSE_DEST_KINDS = {"feedback", "user-story", "feature-request"}
+
+
+def repos_file() -> Path:
+    raw = os.environ.get("JIG_CONFIG", "").strip()
+    if raw:
+        cand = Path(raw).expanduser()
+        if cand.suffix == ".json" or cand.is_file():
+            return cand
+        return cand / "repos.json"
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))).expanduser()
+    return xdg / "jig" / "repos.json"
+
+
+def feedback_dir() -> Path:
+    return repos_file().parent / "feedback"
+
+
+def _fold_punct(name: str) -> str:
+    norm = unicodedata.normalize("NFKD", name)
+    ascii_only = "".join(ch for ch in norm if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", ascii_only.lower())
+
+
+def inspect_checkout_meta(checkout: Path) -> dict[str, str]:
+    """Read live tool, kind, and board name from a checkout without mutating repos.json."""
+    candidates = [
+        ("cjig", checkout / ".cjig" / "config.json"),
+        ("jig", checkout / ".jig" / "process" / "config.json"),
+        ("jig", checkout / ".jig" / "config.json"),
+    ]
+    for tool, cfg_fp in candidates:
+        if cfg_fp.is_file():
+            try:
+                cfg = json.loads(cfg_fp.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    kind = str(cfg.get("kind", "") or "").strip()
+                    if not kind:
+                        if (checkout / ".cjig" / "para.json").is_file() or (checkout / ".jig" / "process" / "para.json").is_file():
+                            kind = "para"
+                        else:
+                            kind = "standalone"
+                    return {
+                        "tool": tool,
+                        "kind": kind,
+                        "board_name": str(cfg.get("name", "") or "").strip(),
+                    }
+            except json.JSONDecodeError:
+                pass
+    return {"tool": "none", "kind": "plain", "board_name": ""}
+
+
+def _load_repos_envelope() -> tuple[str, dict[str, Any], dict[str, dict[str, Any]]]:
+    rf = repos_file()
+    if not rf.is_file():
+        return "flat", {}, {}
+    try:
+        raw = json.loads(rf.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CjigError(f"{rf}: invalid JSON: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise CjigError(f"{rf}: top-level JSON value must be an object")
+
+    if "repos" in raw and isinstance(raw["repos"], dict) and "path" not in raw["repos"]:
+        mode = "wrapped"
+        meta = {k: v for k, v in raw.items() if k != "repos"}
+        src_entries = raw["repos"]
+    else:
+        mode = "flat"
+        meta = {}
+        src_entries = {}
+        for k, v in raw.items():
+            if isinstance(v, dict) and "path" in v:
+                src_entries[k] = v
+            elif isinstance(v, str):
+                src_entries[k] = {"path": v}
+            else:
+                meta[k] = v
+
+    entries: dict[str, dict[str, Any]] = {}
+    for k, v in src_entries.items():
+        if isinstance(v, dict):
+            copied = dict(v)
+            copied.pop("kind", None)
+            entries[str(k)] = copied
+        elif isinstance(v, str):
+            entries[str(k)] = {"path": v}
+    return mode, meta, entries
+
+
+def load_repos() -> dict[str, dict[str, Any]]:
+    _, _, entries = _load_repos_envelope()
+    return entries
+
+
+def save_repos(entries: dict[str, dict[str, Any]], mode: str | None = None, meta: dict[str, Any] | None = None) -> None:
+    rf = repos_file()
+    if mode is None or meta is None:
+        cur_mode, cur_meta, _ = _load_repos_envelope()
+        mode = mode or cur_mode
+        meta = cur_meta if meta is None else meta
+
+    clean_entries: dict[str, dict[str, Any]] = {}
+    for name, entry in entries.items():
+        ed = dict(entry)
+        ed.pop("kind", None)
+        clean_entries[name] = ed
+
+    out_doc = {**meta, "repos": clean_entries} if mode == "wrapped" else {**meta, **clean_entries}
+    write_json(rf, out_doc)
+
+
+def resolve_repo_query(
+    query: str,
+    entries: dict[str, dict[str, Any]] | None = None,
+    *,
+    strict_near_miss: bool = True,
+) -> tuple[str, dict[str, Any]] | None:
+    """Match repo name case-insensitively across names, aliases, and checkout config name."""
+    if entries is None:
+        entries = load_repos()
+    q = query.strip()
+    if not q:
+        return None
+    q_low = q.lower()
+
+    # Pass 1: exact case-insensitive match on listed key, aliases, or checkout board name
+    board_names: dict[str, str] = {}
+    for name, entry in entries.items():
+        if name.lower() == q_low:
+            return name, entry
+        aliases = [str(a) for a in entry.get("aliases", []) if isinstance(a, str)]
+        if any(a.lower() == q_low for a in aliases):
+            return name, entry
+        raw_p = str(entry.get("path", "") or "").strip()
+        if raw_p:
+            cp = Path(raw_p).expanduser()
+            if cp.is_dir():
+                bname = inspect_checkout_meta(cp)["board_name"]
+                board_names[name] = bname
+                if bname and bname.lower() == q_low:
+                    return name, entry
+
+    # Pass 2: punctuation/diacritic near-miss refusal (e.g. MyApp vs my-app)
+    if strict_near_miss:
+        q_fold = _fold_punct(q)
+        if q_fold:
+            for name, entry in entries.items():
+                cands = [name, *[str(a) for a in entry.get("aliases", []) if isinstance(a, str)]]
+                if board_names.get(name):
+                    cands.append(board_names[name])
+                if any(_fold_punct(c) == q_fold for c in cands if c):
+                    raise CjigError(
+                        f"near-miss repo name '{q}': registered as '{name}' "
+                        f"(use '{name}' or add an alias via 'cjig repos alias {name} {q}')"
+                    )
+    return None
+
+
+def repo_path(name: str, *, strict_near_miss: bool = False) -> Path | None:
+    found = resolve_repo_query(name, strict_near_miss=strict_near_miss)
+    if found is None:
+        return None
+    raw_p = str(found[1].get("path", "") or "").strip()
+    if not raw_p:
+        return None
+    p = Path(raw_p).expanduser()
+    return p.resolve() if p.exists() else p
+
+
+def names_this_repo(target: str, main_top: Path) -> bool:
+    t_low = target.strip().lower()
+    if not t_low:
+        return False
+    known: set[str] = {main_top.name.lower()}
+    meta = inspect_checkout_meta(main_top)
+    if meta["board_name"]:
+        known.add(meta["board_name"].lower())
+    try:
+        entries = load_repos()
+    except CjigError:
+        entries = {}
+    for name, entry in entries.items():
+        raw_p = str(entry.get("path", "") or "").strip()
+        if raw_p:
+            ep = Path(raw_p).expanduser()
+            if ep.exists() and ep.resolve() == main_top.resolve():
+                known.add(name.lower())
+                for a in entry.get("aliases", []):
+                    if isinstance(a, str):
+                        known.add(a.lower())
+    return t_low in known
+
+
+def cmd_repos(args: argparse.Namespace) -> int:
+    action = args.repos_cmd or "list"
+    mode, meta, entries = _load_repos_envelope()
+
+    if action == "list":
+        if not entries:
+            print(f"No repositories registered in {repos_file()}.")
+        else:
+            for name in sorted(entries):
+                entry = entries[name]
+                raw_p = str(entry.get("path", "") or "")
+                p = Path(raw_p).expanduser()
+                exists = p.is_dir()
+                info = inspect_checkout_meta(p) if exists else {"tool": "missing", "kind": "missing", "board_name": ""}
+                aliases = entry.get("aliases") or []
+                alias_str = f" (aliases: {', '.join(str(a) for a in aliases)})" if aliases else ""
+                status_tag = "" if exists else " [missing]"
+                print(f"  {name}: {raw_p} [{info['tool']}:{info['kind']}]{alias_str}{status_tag}")
+        if repo_path("carbon-jig", strict_near_miss=False) is None:
+            print("tool reports wait in ~/.config/jig/feedback while the carbon-jig repo isn't registered")
+        return 0
+
+    if action == "which":
+        if not args.arg1:
+            die("usage: cjig repos which <name>")
+        matched = resolve_repo_query(args.arg1, entries, strict_near_miss=True)
+        if matched is None:
+            die(f"repository '{args.arg1}' is not registered in {repos_file()}")
+        raw_p = str(matched[1].get("path", "") or "")
+        p = Path(raw_p).expanduser()
+        if not p.is_dir():
+            die(f"registered path for '{matched[0]}' does not exist: {raw_p}")
+        print(str(p.resolve()))
+        return 0
+
+    if action == "add":
+        if not args.arg1:
+            die("usage: cjig repos add <name> [path]")
+        name = args.arg1.strip()
+        raw_target = args.arg2 or "."
+        target_p = Path(raw_target).expanduser().resolve()
+        if not target_p.is_dir():
+            die(f"directory does not exist: {target_p}")
+        existing = resolve_repo_query(name, entries, strict_near_miss=True)
+        if existing is not None and existing[0] != name:
+            die(f"'{name}' already resolves to registered repo '{existing[0]}'")
+        prev = dict(entries.get(name, {}))
+        prev["path"] = str(target_p)
+        entries[name] = prev
+        save_repos(entries, mode, meta)
+        print(f"cjig: registered '{name}' -> {target_p}")
+        return 0
+
+    if action == "rename":
+        if not args.arg1 or not args.arg2:
+            die("usage: cjig repos rename <old> <new>")
+        matched = resolve_repo_query(args.arg1, entries, strict_near_miss=True)
+        if matched is None:
+            die(f"repository '{args.arg1}' is not registered")
+        old_key, entry = matched
+        new_key = args.arg2.strip()
+        if new_key != old_key:
+            collision = resolve_repo_query(new_key, {k: v for k, v in entries.items() if k != old_key}, strict_near_miss=True)
+            if collision is not None:
+                die(f"cannot rename to '{new_key}': collides with '{collision[0]}'")
+            entries.pop(old_key)
+            entries[new_key] = entry
+            save_repos(entries, mode, meta)
+        print(f"cjig: renamed '{old_key}' -> '{new_key}'")
+        return 0
+
+    if action == "remove":
+        if not args.arg1:
+            die("usage: cjig repos remove <name>")
+        matched = resolve_repo_query(args.arg1, entries, strict_near_miss=True)
+        if matched is None:
+            die(f"repository '{args.arg1}' is not registered")
+        entries.pop(matched[0])
+        save_repos(entries, mode, meta)
+        print(f"cjig: removed '{matched[0]}'")
+        return 0
+
+    if action == "alias":
+        if not args.arg1 or not args.arg2:
+            die("usage: cjig repos alias <name> <alias> [--remove]")
+        matched = resolve_repo_query(args.arg1, entries, strict_near_miss=True)
+        if matched is None:
+            die(f"repository '{args.arg1}' is not registered")
+        key, entry = matched
+        alias = args.arg2.strip()
+        cur_aliases = [str(a) for a in entry.get("aliases", []) if isinstance(a, str)]
+        if args.remove_alias:
+            cur_aliases = [a for a in cur_aliases if a.lower() != alias.lower()]
+            if cur_aliases:
+                entry["aliases"] = cur_aliases
+            else:
+                entry.pop("aliases", None)
+            save_repos(entries, mode, meta)
+            print(f"cjig: removed alias '{alias}' from '{key}'")
+            return 0
+        other_entries = {k: v for k, v in entries.items() if k != key}
+        collision = resolve_repo_query(alias, other_entries, strict_near_miss=True)
+        if collision is not None:
+            die(f"alias '{alias}' collides with registered repo '{collision[0]}'")
+        if not any(a.lower() == alias.lower() for a in cur_aliases):
+            cur_aliases.append(alias)
+        entry["aliases"] = cur_aliases
+        save_repos(entries, mode, meta)
+        print(f"cjig: added alias '{alias}' -> '{key}'")
+        return 0
+
+    die(f"unknown repos subcommand '{action}'")
+    return 2
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _parse_after_value(raw: str | list[str]) -> list[str]:
+    if isinstance(raw, list):
+        tokens = [str(x).strip() for x in raw]
+    else:
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            s = s[1:-1]
+        tokens = [ _unquote_yaml_scalar(tok) for tok in s.split(",") ]
+    out: list[str] = []
+    for tok in tokens:
+        clean = tok.strip()
+        if not clean:
+            continue
+        norm = clean if clean.endswith(".md") else f"{clean}.md"
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+def _is_safe_relative_dest(dest: str) -> bool:
+    if not dest or dest.startswith(("/", "~")) or re.match(r"^[A-Za-z]:", dest):
+        return False
+    if any(ch.isspace() for ch in dest) or any(ch in dest for ch in "*?:;<>|\"'\\"):
+        return False
+    parts = dest.rstrip("/").split("/")
+    if not parts or any(p in {"", ".", ".."} for p in parts):
+        return False
+    return True
+
+
+def read_staged(path: Path) -> dict[str, Any]:
+    """Parse and validate a staged Markdown file's YAML header and body."""
+    if not path.is_file():
+        raise CjigError(f"staged file not found: {path}")
+    raw = path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise CjigError(f"{path.name}: missing opening '---' YAML frontmatter")
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        raise CjigError(f"{path.name}: missing closing '---' YAML frontmatter")
+
+    headers: dict[str, Any] = {}
+    cur_list_key: str | None = None
+    for ln in lines[1:end_idx]:
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        if cur_list_key and re.match(r"^\s*-\s+", ln):
+            item_val = _unquote_yaml_scalar(re.sub(r"^\s*-\s+", "", ln))
+            headers.setdefault(cur_list_key, []).append(item_val)
+            continue
+        cur_list_key = None
+        if ":" not in ln:
+            raise CjigError(f"{path.name}: malformed YAML header line '{ln}'")
+        key, val_part = ln.split(":", 1)
+        k = key.strip()
+        v = val_part.strip()
+        if not k:
+            raise CjigError(f"{path.name}: empty header key")
+        if v == "":
+            headers[k] = []
+            cur_list_key = k
+        else:
+            headers[k] = _unquote_yaml_scalar(v)
+
+    for req in HEADER_KEYS:
+        val = headers.get(req)
+        if val is None or (isinstance(val, str) and not val.strip()) or val == []:
+            if req == "from":
+                raise CjigError(f"{path.name}: no from: a report names the repo it came from")
+            raise CjigError(f"{path.name}: missing required header '{req}'")
+
+    if str(headers["staged"]).lower() != "true":
+        raise CjigError(f"{path.name}: 'staged' must be 'true' (got '{headers['staged']}')")
+    if str(headers["status"]).lower() != "staged":
+        raise CjigError(f"{path.name}: 'status' must be 'staged' (got '{headers['status']}')")
+
+    kind = str(headers["kind"]).strip()
+    if kind not in KINDS:
+        raise CjigError(f"{path.name}: unknown kind '{kind}' (expected one of {', '.join(KINDS)})")
+
+    change = str(headers["change"]).strip()
+    if change not in VALID_CHANGES:
+        raise CjigError(f"{path.name}: invalid change '{change}'")
+
+    if kind == "feedback":
+        frm = headers.get("from")
+        if not frm or not str(frm).strip():
+            raise CjigError(f"{path.name}: no from: a report names the repo it came from")
+
+    dest = str(headers["destination"]).strip()
+    if kind not in PROSE_DEST_KINDS and not _is_safe_relative_dest(dest):
+        raise CjigError(
+            f"{path.name}: destination '{dest}' must be a safe repo-relative path for kind '{kind}'"
+        )
+
+    after_list = _parse_after_value(headers["after"]) if "after" in headers else []
+    body = "\n".join(lines[end_idx + 1 :]).lstrip("\n")
+    if not body.strip():
+        raise CjigError(f"{path.name}: staged body is empty")
+
+    return {
+        "path": path,
+        "name": path.name,
+        "headers": headers,
+        "target": str(headers["target"]).strip(),
+        "kind": kind,
+        "change": change,
+        "destination": dest,
+        "source": str(headers["source"]).strip(),
+        "from": str(headers.get("from", "") or "").strip(),
+        "cjig_version": str(headers.get("cjig_version", "") or "").strip(),
+        "jig_version": str(headers.get("jig_version", "") or "").strip(),
+        "after": after_list,
+        "body": body,
+    }
+
+
+def target_staging_dir(checkout: Path) -> Path:
+    """Detect existing staging directory in order: .cjig/staging, .jig/project/staging, .jig/staging."""
+    if (checkout / ".cjig").is_dir():
+        d = checkout / ".cjig" / "staging"
+        d.mkdir(parents=True, exist_ok=True)
+        gi = d / ".gitignore"
+        if not gi.exists():
+            gi.write_text("*\n", encoding="utf-8")
+        return d
+    if (checkout / ".jig" / "project").is_dir():
+        d = checkout / ".jig" / "project" / "staging"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    if (checkout / ".jig").is_dir():
+        d = checkout / ".jig" / "staging"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    raise CjigError(f"target checkout '{checkout}' has neither .cjig/ nor .jig/ directory")
+
+
+def map_incoming_destination(dest: str, *, target_is_cjig: bool = True) -> str:
+    """Map original jig relative paths onto carbon-jig paths when resolving in a .cjig repo."""
+    if not target_is_cjig:
+        return dest
+    clean = dest.strip()
+    exact_map = {
+        ".jig/project/roadmap.json": ".cjig/roadmap.json",
+        ".jig/roadmap.json": ".cjig/roadmap.json",
+        ".jig/roadmap.md": ".cjig/roadmap.json",
+        ".jig/process/config.json": ".cjig/config.json",
+        ".jig/config.json": ".cjig/config.json",
+        ".jig/product/decisions": ".cjig/decisions",
+        ".jig/decisions": ".cjig/decisions",
+        ".jig/project/specs": ".cjig/specs",
+        ".jig/specs": ".cjig/specs",
+    }
+    if clean in exact_map:
+        return exact_map[clean]
+    prefix_map = (
+        (".jig/project/specs/", ".cjig/specs/"),
+        (".jig/specs/", ".cjig/specs/"),
+        (".jig/product/decisions/", ".cjig/decisions/"),
+        (".jig/decisions/", ".cjig/decisions/"),
+        (".jig/process/workarounds/", ".cjig/workarounds/"),
+        (".jig/workarounds/", ".cjig/workarounds/"),
+        (".jig/product/ideas/", ".cjig/ideas/"),
+        (".jig/ideas/", ".cjig/ideas/"),
+    )
+    for old_pfx, new_pfx in prefix_map:
+        if clean.startswith(old_pfx):
+            return new_pfx + clean[len(old_pfx) :]
+    return clean
+
+
+def collect_inbound_staged(main_top: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect staged files from local staging folders + matching ~/.config/jig/feedback/*.md."""
+    items: list[dict[str, Any]] = []
+    errors: list[str] = []
+    seen_names: set[str] = set()
+
+    local_dirs = [
+        main_top / ".cjig" / "staging",
+        main_top / ".jig" / "project" / "staging",
+        main_top / ".jig" / "staging",
+    ]
+    for sdir in local_dirs:
+        if not sdir.is_dir():
+            continue
+        for fp in sorted(sdir.glob("*.md")):
+            if fp.name in seen_names:
+                continue
+            try:
+                rec = read_staged(fp)
+                rec["origin"] = "local"
+                items.append(rec)
+                seen_names.add(fp.name)
+            except CjigError as exc:
+                errors.append(str(exc))
+
+    fb = feedback_dir()
+    if fb.is_dir():
+        for fp in sorted(fb.glob("*.md")):
+            if fp.name in seen_names:
+                continue
+            try:
+                rec = read_staged(fp)
+                if names_this_repo(rec["target"], main_top):
+                    rec["origin"] = "feedback"
+                    items.append(rec)
+                    seen_names.add(fp.name)
+            except CjigError:
+                continue
+
+    return items, errors
+
+
+def batch_order(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[list[str]], list[str]]:
+    """Order staged items topologically by 'after', surfacing cycles and cycle-blocked files."""
+    by_name = {it["name"]: it for it in items}
+    present = set(by_name)
+    deps: dict[str, set[str]] = {
+        name: {d for d in it.get("after", []) if d in present}
+        for name, it in by_name.items()
+    }
+    ready = sorted([n for n, ds in deps.items() if not ds])
+    ordered: list[dict[str, Any]] = []
+    resolved_set: set[str] = set()
+
+    while ready:
+        cur = ready.pop(0)
+        ordered.append(by_name[cur])
+        resolved_set.add(cur)
+        for other, ds in deps.items():
+            if other not in resolved_set and other not in ready and cur in ds:
+                if ds.issubset(resolved_set):
+                    ready.append(other)
+                    ready.sort()
+
+    remaining = sorted(present - resolved_set)
+    if not remaining:
+        return ordered, [], []
+
+    # Tarjan SCC on remaining subgraph to separate cycle members from cycle-blocked nodes
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    sccs: list[list[str]] = []
+
+    def strongconnect(node: str) -> None:
+        nonlocal index_counter
+        indices[node] = index_counter
+        lowlink[node] = index_counter
+        index_counter += 1
+        stack.append(node)
+        on_stack.add(node)
+        for nxt in sorted(deps[node] & set(remaining)):
+            if nxt not in indices:
+                strongconnect(nxt)
+                lowlink[node] = min(lowlink[node], lowlink[nxt])
+            elif nxt in on_stack:
+                lowlink[node] = min(lowlink[node], indices[nxt])
+        if lowlink[node] == indices[node]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == node:
+                    break
+            sccs.append(sorted(comp))
+
+    for n in remaining:
+        if n not in indices:
+            strongconnect(n)
+
+    cycles: list[list[str]] = []
+    cycle_members: set[str] = set()
+    for comp in sccs:
+        if len(comp) > 1 or (len(comp) == 1 and comp[0] in deps[comp[0]]):
+            cycles.append(comp)
+            cycle_members.update(comp)
+    cycle_blocked = sorted(set(remaining) - cycle_members)
+    return ordered, cycles, cycle_blocked
+
+
+def _triage_path(common: Path) -> Path:
+    d = common / "cjig"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "triage.json"
+
+
+def load_triage(common: Path) -> dict[str, dict[str, Any]]:
+    tp = _triage_path(common)
+    if not tp.is_file():
+        return {}
+    try:
+        doc = json.loads(tp.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def save_triage(common: Path, data: dict[str, dict[str, Any]]) -> None:
+    write_json(_triage_path(common), data)
+
+
+def extract_spec_headers(spec_text: str) -> dict[str, Any]:
+    """Extract Scope:, After:, Source: lines, and Kept separate from lines from a spec."""
+    scope = ""
+    after: list[str] = []
+    sources: list[str] = []
+    kept_separate: list[str] = []
+    in_source_block = False
+
+    for ln in spec_text.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            break
+        if in_source_block:
+            if s.startswith("- "):
+                sources.append(s[2:].strip())
+                continue
+            in_source_block = False
+        if m := re.match(r"^Scope:\s*(.+)$", s):
+            scope = m.group(1).strip()
+        elif m := re.match(r"^After:\s*(.+)$", s):
+            after.extend([tok.strip() for tok in m.group(1).split(",") if tok.strip()])
+        elif re.match(r"^Source:\s*$", s):
+            in_source_block = True
+        elif m := re.match(r"^Source:\s*(.+)$", s):
+            sources.append(m.group(1).strip())
+        elif m := re.match(r"^Kept separate from\s+([^:]+):\s*(.+)$", s):
+            kept_separate.append(m.group(1).strip())
+
+    return {
+        "scope": scope,
+        "after": after,
+        "sources": sources,
+        "kept_separate": kept_separate,
+    }
+
+
+def extract_spec_touches(spec_text: str) -> list[str]:
+    touches: list[str] = []
+    in_touches = False
+    for ln in spec_text.splitlines():
+        s = ln.strip()
+        if s.startswith("## "):
+            in_touches = s.lower() == "## touches"
+            continue
+        if in_touches and s.startswith("-"):
+            backticked = re.findall(r"`([^`]+)`", s)
+            if backticked:
+                touches.extend([b.strip() for b in backticked if b.strip()])
+            else:
+                raw = s.lstrip("-").strip()
+                if raw:
+                    touches.append(raw)
+    return touches
+
+
+def _spec_ref_matches(ref: str, spec_stem: str) -> bool:
+    clean = ref.strip().strip("`")
+    return clean in {
+        spec_stem,
+        f"{spec_stem}.md",
+        f".cjig/specs/{spec_stem}.md",
+    }
+
+
+def _touches_overlap(a_list: list[str], b_list: list[str]) -> bool:
+    for a in a_list:
+        ap = a.rstrip("/")
+        for b in b_list:
+            bp = b.rstrip("/")
+            if ap == bp or ap.startswith(bp + "/") or bp.startswith(ap + "/"):
+                return True
+    return False
+
+
+def _verify_provenance_and_overlap(main_top: Path, item: dict[str, Any]) -> None:
+    """Verify Source: <source> (staged as <name>) is carried in .cjig/specs/ or .cjig/handoffs/."""
+    mark = f"{item['source']} (staged as {item['name']})"
+    alt_mark = f"(staged as {item['name']})"
+    carrying_specs: list[Path] = []
+
+    specs_dir = main_top / ".cjig" / "specs"
+    if specs_dir.is_dir():
+        for sp in sorted(specs_dir.glob("*.md")):
+            txt = sp.read_text(encoding="utf-8", errors="ignore")
+            hdrs = extract_spec_headers(txt)
+            for src_line in hdrs["sources"]:
+                if src_line == mark or src_line.startswith(mark + ":"):
+                    carrying_specs.append(sp)
+                    break
+            else:
+                for ln in txt.splitlines():
+                    s = ln.strip()
+                    if s == f"Source: {mark}" or s.startswith(f"Source: {mark}:"):
+                        carrying_specs.append(sp)
+                        break
+
+    carried_in_handoff = False
+    handoffs_dir = main_top / ".cjig" / "handoffs"
+    if handoffs_dir.is_dir():
+        for hp in sorted(handoffs_dir.glob("*.md")):
+            htxt = hp.read_text(encoding="utf-8", errors="ignore")
+            if "- **Partial:** yes" in htxt:
+                continue
+            if mark in htxt or (alt_mark in htxt and item["source"] in htxt):
+                carried_in_handoff = True
+                break
+
+    if not carrying_specs and not carried_in_handoff:
+        raise CjigError(
+            f"cannot resolve '{item['name']}': no spec in .cjig/specs/ (or completed handoff note) carries "
+            f"'Source: {mark}'"
+        )
+
+    # Check Touches overlap across waiting specs
+    if carrying_specs and specs_dir.is_dir():
+        all_specs = sorted(specs_dir.glob("*.md"))
+        for csp in carrying_specs:
+            ctxt = csp.read_text(encoding="utf-8", errors="ignore")
+            chdrs = extract_spec_headers(ctxt)
+            ctouches = extract_spec_touches(ctxt)
+            if not ctouches:
+                continue
+            for osp in all_specs:
+                if osp == csp:
+                    continue
+                otxt = osp.read_text(encoding="utf-8", errors="ignore")
+                ohdrs = extract_spec_headers(otxt)
+                otouches = extract_spec_touches(otxt)
+                if _touches_overlap(ctouches, otouches):
+                    answered = any(_spec_ref_matches(r, osp.stem) for r in chdrs["kept_separate"]) or any(
+                        _spec_ref_matches(r, csp.stem) for r in ohdrs["kept_separate"]
+                    )
+                    if not answered:
+                        raise CjigError(
+                            f"spec '{csp.name}' overlaps Touches with waiting spec '{osp.name}'; "
+                            f"consolidate or add 'Kept separate from .cjig/specs/{osp.name}: <reason>'"
+                        )
+
+
+def _locate_staged_by_arg(main_top: Path, arg: str) -> dict[str, Any]:
+    cand_path = Path(arg)
+    if cand_path.is_file():
+        rec = read_staged(cand_path.resolve())
+        rec["origin"] = "feedback" if cand_path.resolve().parent == feedback_dir().resolve() else "local"
+        return rec
+    want = arg if arg.endswith(".md") else f"{arg}.md"
+    items, errs = collect_inbound_staged(main_top)
+    for it in items:
+        if it["name"] == want:
+            return it
+    for e in errs:
+        if e.startswith(f"{want}:"):
+            raise CjigError(e)
+    raise CjigError(f"staged file not found: {arg}")
+
+
+def _inject_spec_provenance(body: str, item: dict[str, Any]) -> str:
+    mark = f"{item['source']} (staged as {item['name']})"
+    after_stems = [a[:-3] if a.endswith(".md") else a for a in item.get("after", [])]
+    lines = body.splitlines()
+    has_mark = f"(staged as {item['name']})" in body
+    has_after = bool(re.search(r"^After:\s*\S+", body, re.M))
+
+    insert_at = 1 if lines and lines[0].startswith("# ") else 0
+    while insert_at < len(lines) and (
+        not lines[insert_at].strip()
+        or lines[insert_at].startswith(("Scope:", "After:", "Kept separate from "))
+    ):
+        insert_at += 1
+
+    additions: list[str] = []
+    if after_stems and not has_after:
+        additions.append(f"After: {', '.join(after_stems)}")
+    if not has_mark:
+        additions.append(f"Source: {mark}")
+    if not additions:
+        return body if body.endswith("\n") else body + "\n"
+
+    prefix = lines[:insert_at]
+    suffix = lines[insert_at:]
+    if prefix and prefix[-1].strip() != "" and not prefix[-1].startswith(("Scope:", "After:", "Kept separate from ")):
+        prefix.append("")
+    merged = [*prefix, *additions, *( [""] if suffix and suffix[0].strip() != "" else [] ), *suffix]
+    return "\n".join(merged).rstrip() + "\n"
+
+
+def _unlink_staged_file(main_top: Path, fp: Path) -> None:
+    try:
+        rel = fp.resolve().relative_to(main_top.resolve()).as_posix()
+        is_tracked = run_git(main_top, "ls-files", "--error-unmatch", rel).returncode == 0
+        if is_tracked:
+            run_git(main_top, "rm", "-f", "--quiet", rel, check=False)
+            return
+    except ValueError:
+        pass
+    fp.unlink(missing_ok=True)
+
+
+def _collision_free_path(directory: Path, stem: str, suffix: str = ".md", extra_dir: Path | None = None) -> Path:
+    cand = directory / f"{stem}{suffix}"
+    alt = (extra_dir / f"{stem}{suffix}") if extra_dir else None
+    idx = 2
+    while cand.exists() or (alt is not None and alt.exists()):
+        cand = directory / f"{stem}-{idx}{suffix}"
+        alt = (extra_dir / f"{stem}-{idx}{suffix}") if extra_dir else None
+        idx += 1
+    return cand
+
+
+def cmd_staging(
+    args: argparse.Namespace,
+    *,
+    on_spec_resolved: Callable[[Path, str, str, list[str]], None] | None = None,
+    is_staged_held: Callable[[Path, str], bool] | None = None,
+) -> int:
+    action = args.staging_cmd or ("conclude" if args.conclude else "list")
+
+    # `cjig staging check <file>...` works standalone outside any git repository!
+    if action == "check":
+        if not args.files:
+            die("usage: cjig staging check <file>...")
+        parsed: list[dict[str, Any]] = []
+        for raw_f in args.files:
+            rec = read_staged(Path(raw_f))
+            parsed.append(rec)
+        _, cycles, _ = batch_order(parsed)
+        if cycles:
+            ring_desc = "; ".join(" -> ".join([*c, c[0]]) for c in cycles)
+            die(f"staged 'after' dependency cycle: {ring_desc}")
+        for rec in parsed:
+            print(f"ok: {rec['name']} (kind={rec['kind']}, target={rec['target']})")
+        return 0
+
+    _, main_top, common = find_git_roots()
+    triage = load_triage(common)
+
+    if action == "conclude" or args.conclude:
+        target_arg = args.conclude or (args.files[0] if args.files else "")
+        if not target_arg or not args.about:
+            die("usage: cjig staging --conclude <file> --about '<what is missing>'")
+        item = _locate_staged_by_arg(main_top, target_arg)
+        triage[item["name"]] = {
+            "call": "concluded",
+            "about": args.about.strip(),
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        save_triage(common, triage)
+        print(f"cjig: marked '{item['name']}' concluded ({args.about.strip()})")
+        return 0
+
+    if action == "list":
+        items, errs = collect_inbound_staged(main_top)
+        ordered, cycles, blocked = batch_order(items)
+        if not items and not errs:
+            print("No staged files.")
+            return 0
+        for it in ordered:
+            loc_tag = " [~/.config/jig/feedback]" if it.get("origin") == "feedback" else ""
+            after_tag = f" (after: {', '.join(it['after'])})" if it.get("after") else ""
+            tri = triage.get(it["name"])
+            tri_tag = f" [concluded: {tri.get('about', '')}]" if tri and tri.get("call") == "concluded" else ""
+            frm_tag = f" from={it['from']}" if it.get("from") else ""
+            print(f"  - {it['name']}: kind={it['kind']}{frm_tag} -> {it['destination']}{after_tag}{loc_tag}{tri_tag}")
+        for cyc in cycles:
+            print(f"  ! cycle: {' -> '.join([*cyc, cyc[0]])}", file=sys.stderr)
+        for blk in blocked:
+            print(f"  ! blocked by cycle: {blk}", file=sys.stderr)
+        for err in errs:
+            print(f"  ! invalid: {err}", file=sys.stderr)
+        return 2 if (errs or cycles) else 0
+
+    if action == "drop":
+        if not args.files:
+            die("usage: cjig staging drop <file> [--reason '...']")
+        item = _locate_staged_by_arg(main_top, args.files[0])
+        if is_staged_held and is_staged_held(main_top, item["name"]):
+            die(f"cannot drop '{item['name']}': held in .cjig/roadmap.json (run 'cjig roadmap unhold staged:{item['name']}' first)")
+        _unlink_staged_file(main_top, item["path"])
+        if item["name"] in triage:
+            triage.pop(item["name"], None)
+            save_triage(common, triage)
+        reason_sfx = f" — {args.reason}" if args.reason else ""
+        print(f"cjig: dropped '{item['name']}'{reason_sfx}")
+        return 0
+
+    if action == "resolve":
+        if not args.files:
+            die("usage: cjig staging resolve <file>")
+        item = _locate_staged_by_arg(main_top, args.files[0])
+        all_items, _ = collect_inbound_staged(main_top)
+        _, cycles, blocked = batch_order(all_items)
+        cycle_names = {n for c in cycles for n in c} | set(blocked)
+        if item["name"] in cycle_names:
+            die(f"cannot resolve '{item['name']}': part of or blocked by an 'after' dependency cycle")
+
+        present_names = {it["name"] for it in all_items}
+        unresolved_deps = [d for d in item.get("after", []) if d in present_names]
+        if unresolved_deps:
+            die(f"cannot resolve '{item['name']}': upstream staged file(s) still unresolved: {', '.join(unresolved_deps)}")
+
+        # Outbound forwarding when target names another repository
+        if not names_this_repo(item["target"], main_top):
+            t_checkout = repo_path(item["target"], strict_near_miss=True)
+            if t_checkout is not None:
+                if not t_checkout.is_dir():
+                    die(f"registered path for '{item['target']}' does not exist: {t_checkout}")
+                dst_dir = target_staging_dir(t_checkout)
+                dst_fp = dst_dir / item["name"]
+                if dst_fp.exists():
+                    die(f"destination already has '{item['name']}': {dst_fp}")
+                shutil.copy2(item["path"], dst_fp)
+                _unlink_staged_file(main_top, item["path"])
+                print(f"cjig: forwarded '{item['name']}' -> {dst_fp}")
+                return 0
+            if item["kind"] == "feedback":
+                fb = feedback_dir()
+                fb.mkdir(parents=True, exist_ok=True)
+                dst_fp = _collision_free_path(fb, item["path"].stem)
+                shutil.copy2(item["path"], dst_fp)
+                _unlink_staged_file(main_top, item["path"])
+                print(f"cjig: '{item['target']}' not registered; parked feedback at {dst_fp}")
+                return 0
+            die(
+                f"target repository '{item['target']}' is not registered in {repos_file()} "
+                f"(run: cjig repos add {item['target']} <path>)"
+            )
+
+        # Inbound resolution in this repository
+        if item["kind"] in PROSE_DEST_KINDS:
+            _verify_provenance_and_overlap(main_top, item)
+            _unlink_staged_file(main_top, item["path"])
+            if item["name"] in triage:
+                triage.pop(item["name"], None)
+                save_triage(common, triage)
+            print(f"cjig: resolved {item['kind']} '{item['name']}'")
+            return 0
+
+        target_is_cjig = (main_top / ".cjig").is_dir()
+        mapped_dest = map_incoming_destination(item["destination"], target_is_cjig=target_is_cjig)
+        if not _is_safe_relative_dest(mapped_dest):
+            die(f"mapped destination '{mapped_dest}' is not a safe relative path")
+
+        dst_path = main_top / mapped_dest
+        if dst_path.is_dir() or mapped_dest.endswith("/"):
+            dst_path = dst_path / item["name"]
+        if item["change"] == "new" and dst_path.exists() and not args.force:
+            die(f"destination already exists: {dst_path.relative_to(main_top)} (pass --force or use change: update)")
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        body_out = item["body"] if item["body"].endswith("\n") else item["body"] + "\n"
+        if item["kind"] == "spec":
+            body_out = _inject_spec_provenance(body_out, item)
+
+        if item["change"] == "append" and dst_path.is_file():
+            existing_txt = dst_path.read_text(encoding="utf-8")
+            sep = "" if existing_txt.endswith("\n") else "\n"
+            dst_path.write_text(existing_txt + sep + "\n" + body_out, encoding="utf-8")
+        else:
+            dst_path.write_text(body_out, encoding="utf-8")
+
+        was_tracked = False
+        try:
+            rel_st = item["path"].resolve().relative_to(main_top.resolve()).as_posix()
+            was_tracked = run_git(main_top, "ls-files", "--error-unmatch", rel_st).returncode == 0
+        except ValueError:
+            pass
+
+        _unlink_staged_file(main_top, item["path"])
+        if item["name"] in triage:
+            triage.pop(item["name"], None)
+            save_triage(common, triage)
+
+        if item["kind"] == "spec" and on_spec_resolved is not None:
+            after_stems = [a[:-3] if a.endswith(".md") else a for a in item.get("after", [])]
+            on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems)
+
+        if was_tracked:
+            run_git(main_top, "add", str(dst_path.relative_to(main_top)), check=False)
+
+        print(f"cjig: resolved '{item['name']}' -> {dst_path.relative_to(main_top)}")
+        return 0
+
+    die(f"unknown staging action '{action}'")
+    return 2
+
+
+def _compute_cjig_version(repo_top: Path | None) -> str:
+    if repo_top is not None:
+        cjig_fp = repo_top / ".cjig" / "cjig.py"
+        if cjig_fp.is_file():
+            p = run_git(repo_top, "hash-object", str(cjig_fp))
+            if p.returncode == 0 and p.stdout.strip():
+                return p.stdout.strip()[:12]
+            return hashlib.sha256(cjig_fp.read_bytes()).hexdigest()[:12]
+    self_fp = Path(__file__).resolve()
+    return hashlib.sha256(self_fp.read_bytes()).hexdigest()[:12]
+
+
+def cmd_feedback(args: argparse.Namespace) -> int:
+    if args.body_file == "-":
+        body = sys.stdin.read()
+    else:
+        bf = Path(args.body_file).expanduser()
+        if not bf.is_file():
+            die(f"body file not found: {bf}")
+        body = bf.read_text(encoding="utf-8")
+    if not body.strip():
+        die("feedback body cannot be empty")
+
+    repo_top: Path | None = None
+    from_repo = args.from_repo or ""
+    try:
+        _, main_top, _ = find_git_roots()
+        repo_top = main_top
+        if not from_repo:
+            meta = inspect_checkout_meta(main_top)
+            from_repo = meta["board_name"] or main_top.name
+    except CjigError:
+        if not from_repo:
+            from_repo = Path.cwd().name
+
+    safe_slug = re.sub(r"[^a-z0-9-]+", "-", args.slug.strip().lower()).strip("-")
+    safe_from = re.sub(r"[^a-z0-9-]+", "-", from_repo.strip().lower()).strip("-") or "repo"
+    if not safe_slug:
+        die("invalid --slug")
+
+    target = args.target.strip() or "carbon-jig"
+    cjig_ver = _compute_cjig_version(repo_top)
+    date_str = dt.date.today().isoformat()
+    stem = f"feedback-{safe_from}-{date_str}-{safe_slug}"
+
+    target_checkout = repo_path(target, strict_near_miss=True)
+    fb = feedback_dir()
+    if target_checkout is not None and target_checkout.is_dir():
+        dest_dir = target_staging_dir(target_checkout)
+        out_path = _collision_free_path(dest_dir, stem, extra_dir=fb)
+    else:
+        fb.mkdir(parents=True, exist_ok=True)
+        out_path = _collision_free_path(fb, stem)
+
+    source_clean = args.source.strip().replace('"', '\\"')
+    frontmatter = "\n".join([
+        "---",
+        "staged: true",
+        f"target: {target}",
+        "kind: feedback",
+        "change: new",
+        f"destination: a fix in {target}",
+        f'source: "{source_clean}"',
+        f"from: {from_repo}",
+        f"cjig_version: {cjig_ver}",
+        "status: staged",
+        "---",
+        "",
+    ])
+    assembled = frontmatter + body.lstrip("\n").rstrip() + "\n"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(assembled, encoding="utf-8")
+    try:
+        read_staged(out_path)
+    except CjigError:
+        out_path.unlink(missing_ok=True)
+        raise
+
+    print(str(out_path))
+    return 0
+
+# ===== MODULE: roadmap.py =====
+"""Roadmap validation, unphased scopes, intra-scope entry DAGs, ASCII views, and R8 dependencies."""
+
+
+
+TOP_ROADMAP_KEYS = {"products", "phases", "no_phase"}
+PHASE_KEYS = {"product", "name", "note", "exit", "after", "needed_by", "scopes"}
+EXIT_KEYS = {"text", "done"}
+SCOPE_KEYS = {"id", "text", "labels", "touches", "after", "needed_by", "holds"}
+ENTRY_OBJ_KEYS = {"entry", "after", "note"}
+GREEK_PROTOTYPE_WORDS = {"alpha", "beta", "gamma", "delta", "epsilon", "α", "β", "γ", "δ"}
+
+
+def phase_type_info(name: str) -> tuple[int, str]:
+    """Return (order_rank, type_label): Prototype (0) <= Pilot (1) <= Production (2)."""
+    tokens = [t for t in re.split(r"[\s_-]+", name.strip().lower()) if t]
+    first = tokens[0] if tokens else ""
+    if first in GREEK_PROTOTYPE_WORDS:
+        return 0, "Prototype"
+    if first == "pilot":
+        return 1, "Pilot"
+    return 2, "Production"
+
+
+def normalize_entry_item(raw: Any, label: str = "holds") -> dict[str, Any]:
+    if isinstance(raw, str):
+        entry = raw.strip()
+        after: list[str] = []
+        note = ""
+    elif isinstance(raw, dict):
+        extra = set(raw) - ENTRY_OBJ_KEYS
+        if extra:
+            raise CjigError(f"{label}: unknown entry key(s): {', '.join(sorted(extra))}")
+        if not isinstance(raw.get("entry"), str) or not raw["entry"].strip():
+            raise CjigError(f"{label}: entry object requires non-empty string 'entry'")
+        entry = raw["entry"].strip()
+        raw_after = raw.get("after", [])
+        if not isinstance(raw_after, list) or not all(isinstance(x, str) and x.strip() for x in raw_after):
+            raise CjigError(f"{label}: entry '{entry}' 'after' must be a list of non-empty strings")
+        after = [x.strip() for x in raw_after]
+        note = str(raw.get("note", "") or "")
+    else:
+        raise CjigError(f"{label}: held entry must be a string or {{'entry', 'after'}} object")
+
+    if entry.startswith("staged:"):
+        fname = entry[len("staged:") :].strip()
+        if not fname or "/" in fname or not fname.endswith(".md"):
+            raise CjigError(f"{label}: invalid staged entry '{entry}' (expected 'staged:<file>.md')")
+        entry = f"staged:{fname}"
+    elif entry.startswith("spec:"):
+        stem = entry[len("spec:") :].strip()
+        if stem.endswith(".md"):
+            stem = stem[:-3]
+        if not stem or "/" in stem:
+            raise CjigError(f"{label}: invalid spec entry '{entry}' (expected 'spec:<name>')")
+        entry = f"spec:{stem}"
+    else:
+        raise CjigError(f"{label}: entry '{entry}' must start with 'staged:' or 'spec:'")
+
+    return {"entry": entry, "after": after, "note": note}
+
+
+def serialize_entry_item(norm: dict[str, Any]) -> Any:
+    if not norm.get("after") and not norm.get("note"):
+        return norm["entry"]
+    out: dict[str, Any] = {"entry": norm["entry"]}
+    if norm.get("after"):
+        out["after"] = list(norm["after"])
+    if norm.get("note"):
+        out["note"] = norm["note"]
+    return out
+
+
+def _validate_scope_obj(
+    sc: Any,
+    holder_prefix: str,
+    doc_exists_fn: Callable[[str], bool] | None,
+) -> dict[str, Any]:
+    if not isinstance(sc, dict):
+        raise CjigError(f"roadmap.json ({holder_prefix}): scope must be an object")
+    extra = set(sc) - SCOPE_KEYS
+    if extra:
+        raise CjigError(f"roadmap.json ({holder_prefix}): unknown scope field(s): {', '.join(sorted(extra))}")
+    sid = sc.get("id")
+    if not isinstance(sid, str) or not sid.strip() or "/" in sid or any(c.isspace() for c in sid):
+        raise CjigError(f"roadmap.json ({holder_prefix}): scope requires clean non-empty 'id' without '/' or spaces")
+    sid = sid.strip()
+    full_id = f"{holder_prefix}/{sid}"
+
+    if "text" in sc and not isinstance(sc["text"], str):
+        raise CjigError(f"roadmap.json ({full_id}): 'text' must be a string")
+    for list_key in ("labels", "touches", "after", "needed_by"):
+        if list_key in sc:
+            val = sc[list_key]
+            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                raise CjigError(f"roadmap.json ({full_id}): '{list_key}' must be a list of non-empty strings")
+    if "holds" not in sc or not isinstance(sc["holds"], list):
+        raise CjigError(f"roadmap.json ({full_id}): scope requires list 'holds'")
+
+    for tp in sc.get("touches", []):
+        clean_tp = tp.strip()
+        if not clean_tp.startswith("docs/"):
+            raise CjigError(f"roadmap.json ({full_id}): touches path '{clean_tp}' must live under docs/")
+        if doc_exists_fn is not None and not doc_exists_fn(clean_tp):
+            raise CjigError(f"roadmap.json ({full_id}): touches nonexistent docs page '{clean_tp}'")
+
+    norm_holds = [normalize_entry_item(h, full_id) for h in sc["holds"]]
+    return {
+        "id": sid,
+        "full_id": full_id,
+        "phase": holder_prefix,
+        "text": sc.get("text", ""),
+        "labels": list(sc.get("labels", [])),
+        "touches": [t.strip() for t in sc.get("touches", [])],
+        "after": [a.strip() for a in sc.get("after", [])],
+        "needed_by": [n.strip() for n in sc.get("needed_by", [])],
+        "holds": norm_holds,
+    }
+
+
+def validate_roadmap_doc(
+    doc: Any,
+    *,
+    doc_exists_fn: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Validate .cjig/roadmap.json shape, phase types, touches, after refs, self-waits, and cycles."""
+    if not isinstance(doc, dict):
+        raise CjigError("roadmap.json: top-level value must be a JSON object")
+    extra_top = set(doc) - TOP_ROADMAP_KEYS
+    if extra_top:
+        raise CjigError(f"roadmap.json: unknown top-level field(s): {', '.join(sorted(extra_top))}")
+    if "phases" not in doc or not isinstance(doc["phases"], list):
+        raise CjigError("roadmap.json: missing list 'phases'")
+    if "no_phase" not in doc or not isinstance(doc["no_phase"], list):
+        raise CjigError("roadmap.json: missing list 'no_phase'")
+    if "products" in doc and (not isinstance(doc["products"], list) or not all(isinstance(p, str) and p.strip() for p in doc["products"])):
+        raise CjigError("roadmap.json: 'products' must be a list of non-empty strings")
+
+    phases_norm: list[dict[str, Any]] = []
+    seen_phases: set[tuple[str, str]] = set()
+    last_rank_by_product: dict[str, tuple[int, str, str]] = {}
+    all_scopes: dict[str, dict[str, Any]] = {}
+    short_scope_map: dict[str, list[str]] = {}
+    held_owner: dict[str, str] = {}
+    all_entries: dict[str, dict[str, Any]] = {}
+    stem_to_entry: dict[str, str] = {}
+
+    def register_entry(ent: dict[str, Any], holder_id: str) -> None:
+        key = ent["entry"]
+        if key in held_owner:
+            raise CjigError(
+                f"roadmap.json: entry '{key}' held in both '{held_owner[key]}' and '{holder_id}'"
+            )
+        held_owner[key] = holder_id
+        all_entries[key] = {**ent, "holder": holder_id}
+        stem = key.split(":", 1)[1]
+        if stem.endswith(".md"):
+            stem = stem[:-3]
+        stem_to_entry.setdefault(stem, key)
+
+    for ph in doc["phases"]:
+        if not isinstance(ph, dict):
+            raise CjigError("roadmap.json: each phase must be an object")
+        extra_ph = set(ph) - PHASE_KEYS
+        if extra_ph:
+            raise CjigError(f"roadmap.json: unknown phase field(s): {', '.join(sorted(extra_ph))}")
+        pname = ph.get("name")
+        if not isinstance(pname, str) or not pname.strip() or "/" in pname:
+            raise CjigError("roadmap.json: each phase requires a non-empty 'name' without '/'")
+        pname = pname.strip()
+        if pname.lower() == "no phase":
+            raise CjigError("roadmap.json: 'No phase' is reserved")
+        prod = str(ph.get("product", "") or "").strip()
+        if (prod, pname.lower()) in seen_phases:
+            raise CjigError(f"roadmap.json: duplicate phase name '{pname}'")
+        seen_phases.add((prod, pname.lower()))
+
+        rank, ptype = phase_type_info(pname)
+        if prod in last_rank_by_product:
+            prev_rank, prev_type, prev_name = last_rank_by_product[prod]
+            if rank < prev_rank:
+                raise CjigError(
+                    f"roadmap.json: phase '{pname}' ({ptype}) cannot follow '{prev_name}' ({prev_type}); "
+                    f"phase order is Prototype -> Pilot -> Production"
+                )
+        last_rank_by_product[prod] = (rank, ptype, pname)
+
+        if "note" in ph and not isinstance(ph["note"], str):
+            raise CjigError(f"roadmap.json ({pname}): 'note' must be a string")
+        for lk in ("after", "needed_by"):
+            if lk in ph and (not isinstance(ph[lk], list) or not all(isinstance(x, str) and x.strip() for x in ph[lk])):
+                raise CjigError(f"roadmap.json ({pname}): '{lk}' must be a list of non-empty strings")
+
+        exits_norm: list[dict[str, Any]] = []
+        if "exit" in ph:
+            if not isinstance(ph["exit"], list):
+                raise CjigError(f"roadmap.json ({pname}): 'exit' must be a list")
+            for ex in ph["exit"]:
+                if not isinstance(ex, dict) or set(ex) != EXIT_KEYS or not isinstance(ex.get("text"), str) or not ex["text"].strip() or not isinstance(ex.get("done"), bool):
+                    raise CjigError(f"roadmap.json ({pname}): each exit item must be {{'text': non-empty str, 'done': bool}}")
+                exits_norm.append({"text": ex["text"].strip(), "done": ex["done"]})
+
+        if "scopes" not in ph or not isinstance(ph["scopes"], list):
+            raise CjigError(f"roadmap.json ({pname}): phase requires list 'scopes'")
+        seen_sids: set[str] = set()
+        sc_list: list[dict[str, Any]] = []
+        for sc in ph["scopes"]:
+            sc_norm = _validate_scope_obj(sc, pname, doc_exists_fn)
+            if sc_norm["id"].lower() in seen_sids:
+                raise CjigError(f"roadmap.json ({pname}): duplicate scope id '{sc_norm['id']}'")
+            seen_sids.add(sc_norm["id"].lower())
+            all_scopes[sc_norm["full_id"]] = sc_norm
+            short_scope_map.setdefault(sc_norm["id"], []).append(sc_norm["full_id"])
+            for ent in sc_norm["holds"]:
+                register_entry(ent, sc_norm["full_id"])
+            sc_list.append(sc_norm)
+
+        phases_norm.append({
+            "product": prod,
+            "name": pname,
+            "type": ptype,
+            "note": ph.get("note", ""),
+            "exit": exits_norm,
+            "after": [a.strip() for a in ph.get("after", [])],
+            "needed_by": [n.strip() for n in ph.get("needed_by", [])],
+            "scopes": sc_list,
+        })
+
+    no_phase_scopes: list[dict[str, Any]] = []
+    no_phase_entries: list[dict[str, Any]] = []
+    seen_unphased_sids: set[str] = set()
+    for item in doc["no_phase"]:
+        if isinstance(item, dict) and "id" in item:
+            sc_norm = _validate_scope_obj(item, "No phase", doc_exists_fn)
+            if sc_norm["id"].lower() in seen_unphased_sids:
+                raise CjigError(f"roadmap.json (No phase): duplicate unphased scope id '{sc_norm['id']}'")
+            seen_unphased_sids.add(sc_norm["id"].lower())
+            all_scopes[sc_norm["full_id"]] = sc_norm
+            short_scope_map.setdefault(sc_norm["id"], []).append(sc_norm["full_id"])
+            for ent in sc_norm["holds"]:
+                register_entry(ent, sc_norm["full_id"])
+            no_phase_scopes.append(sc_norm)
+        else:
+            ent = normalize_entry_item(item, "No phase")
+            register_entry(ent, "No phase")
+            no_phase_entries.append(ent)
+
+    phase_by_name = {p["name"]: p for p in phases_norm}
+
+    def resolve_ref(raw_ref: str, self_node: str, self_phase: str = "", self_scope: str = "") -> str:
+        r = raw_ref.strip()
+        if r in phase_by_name:
+            target = f"phase:{r}"
+        elif r in all_scopes:
+            target = f"scope:{r}"
+        elif r in short_scope_map and len(short_scope_map[r]) == 1:
+            target = f"scope:{short_scope_map[r][0]}"
+        elif r in short_scope_map and len(short_scope_map[r]) > 1:
+            raise CjigError(f"roadmap.json: ambiguous scope reference '{r}' (matches {', '.join(short_scope_map[r])})")
+        elif r in all_entries:
+            target = f"entry:{r}"
+        elif r in stem_to_entry:
+            target = f"entry:{stem_to_entry[r]}"
+        elif r.endswith(".md") and f"staged:{r}" in all_entries:
+            target = f"entry:staged:{r}"
+        elif "/" in r:
+            # Handle <phase>/<scope>/<entry> or No phase/<entry>
+            parts = r.split("/")
+            if len(parts) == 3:
+                sc_cand = f"{parts[0]}/{parts[1]}"
+                ent_part = parts[2]
+                if sc_cand in all_scopes:
+                    if ent_part in all_entries:
+                        target = f"entry:{ent_part}"
+                    elif ent_part in stem_to_entry:
+                        target = f"entry:{stem_to_entry[ent_part]}"
+                    else:
+                        raise CjigError(f"roadmap.json: unknown 'after' reference '{r}'")
+                else:
+                    raise CjigError(f"roadmap.json: unknown 'after' reference '{r}'")
+            elif len(parts) == 2 and parts[0] == "No phase":
+                ent_part = parts[1]
+                if ent_part in all_entries:
+                    target = f"entry:{ent_part}"
+                elif ent_part in stem_to_entry:
+                    target = f"entry:{stem_to_entry[ent_part]}"
+                else:
+                    raise CjigError(f"roadmap.json: unknown 'after' reference '{r}'")
+            else:
+                raise CjigError(f"roadmap.json: unknown 'after' reference '{r}'")
+        else:
+            raise CjigError(f"roadmap.json: unknown 'after' reference '{r}'")
+
+        if target == self_node:
+            raise CjigError(f"roadmap.json: self-wait on '{raw_ref}'")
+        if self_phase and target == f"phase:{self_phase}":
+            raise CjigError(f"roadmap.json: '{self_node.split(':', 1)[1]}' cannot wait on its own containing phase '{self_phase}'")
+        if self_scope and target == f"scope:{self_scope}":
+            raise CjigError(f"roadmap.json: '{self_node.split(':', 1)[1]}' cannot wait on its own containing scope '{self_scope}'")
+        if self_node.startswith("scope:"):
+            sc_id = self_node.split(":", 1)[1]
+            held_keys = {e["entry"] for e in all_scopes[sc_id]["holds"]}
+            if target.startswith("entry:") and target.split(":", 1)[1] in held_keys:
+                raise CjigError(f"roadmap.json: scope '{sc_id}' cannot wait on its own held entry '{raw_ref}'")
+        if self_node.startswith("phase:"):
+            ph_name = self_node.split(":", 1)[1]
+            if target.startswith("scope:") and all_scopes[target.split(":", 1)[1]]["phase"] == ph_name:
+                raise CjigError(f"roadmap.json: phase '{ph_name}' cannot wait on its own scope '{raw_ref}'")
+        return target
+
+    # Build unified dependency graph to detect any direct or transitive cycles (including containment)
+    graph: dict[str, set[str]] = {}
+    labels: dict[str, str] = {}
+
+    for ph in phases_norm:
+        pnode = f"phase:{ph['name']}"
+        labels[pnode] = ph["name"]
+        graph.setdefault(pnode, set())
+        for sc in ph["scopes"]:
+            graph[pnode].add(f"scope:{sc['full_id']}")
+        for a in ph["after"]:
+            t = resolve_ref(a, pnode)
+            graph[pnode].add(t)
+
+    for full_id, sc in all_scopes.items():
+        snode = f"scope:{full_id}"
+        labels[snode] = full_id
+        graph.setdefault(snode, set())
+        for ent in sc["holds"]:
+            graph[snode].add(f"entry:{ent['entry']}")
+        if sc["phase"] != "No phase":
+            # Inherit phase waits for cycle detection across phases/scopes
+            for pa in phase_by_name[sc["phase"]]["after"]:
+                graph[snode].add(resolve_ref(pa, f"phase:{sc['phase']}"))
+        for a in sc["after"]:
+            t = resolve_ref(a, snode, self_phase=(sc["phase"] if sc["phase"] != "No phase" else ""))
+            graph[snode].add(t)
+
+    for ekey, ent in all_entries.items():
+        enode = f"entry:{ekey}"
+        labels[enode] = ekey
+        graph.setdefault(enode, set())
+        holder = ent["holder"]
+        holder_phase = ""
+        holder_scope = ""
+        if holder != "No phase":
+            holder_scope = holder
+            sc_obj = all_scopes[holder]
+            if sc_obj["phase"] != "No phase":
+                holder_phase = sc_obj["phase"]
+            for sa in sc_obj["after"]:
+                graph[enode].add(resolve_ref(sa, f"scope:{holder}", self_phase=holder_phase))
+        for a in ent["after"]:
+            t = resolve_ref(a, enode, self_phase=holder_phase, self_scope=holder_scope)
+            graph[enode].add(t)
+
+    # DFS cycle finder reporting the exact ring members
+    state_map: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    trail: list[str] = []
+
+    def dfs(u: str) -> None:
+        state_map[u] = 1
+        trail.append(u)
+        for v in sorted(graph.get(u, ())):
+            st = state_map.get(v, 0)
+            if st == 1:
+                idx = trail.index(v)
+                ring = [labels.get(x, x) for x in trail[idx:]] + [labels.get(v, v)]
+                raise CjigError(f"roadmap.json: dependency cycle (ring): {' -> '.join(ring)}")
+            if st == 0:
+                dfs(v)
+        trail.pop()
+        state_map[u] = 2
+
+    for node in sorted(graph):
+        if state_map.get(node, 0) == 0:
+            dfs(node)
+
+    return {
+        "products": list(doc.get("products", [])),
+        "phases": phases_norm,
+        "no_phase_scopes": no_phase_scopes,
+        "no_phase_entries": no_phase_entries,
+        "all_scopes": all_scopes,
+        "all_entries": all_entries,
+        "stem_to_entry": stem_to_entry,
+        "short_scope_map": short_scope_map,
+    }
+
+
+def load_roadmap_from_disk(main_top: Path, *, validate_docs: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+    rm_fp = main_top / ".cjig" / "roadmap.json"
+    if not rm_fp.is_file():
+        raw_doc: dict[str, Any] = {"products": [], "phases": [], "no_phase": []}
+    else:
+        raw_doc = loads_strict_json(rm_fp.read_text(encoding="utf-8"), ".cjig/roadmap.json")
+    doc_fn = (lambda rel: (main_top / rel).is_file()) if validate_docs else None
+    parsed = validate_roadmap_doc(raw_doc, doc_exists_fn=doc_fn)
+    return raw_doc, parsed
+
+
+def _completed_spec_stems(main_top: Path) -> set[str]:
+    done: set[str] = set()
+    hdir = main_top / ".cjig" / "handoffs"
+    if not hdir.is_dir():
+        return done
+    for hp in sorted(hdir.glob("*.md")):
+        txt = hp.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"^-\s+\*\*Partial:\*\*\s*yes\s*$", txt, re.M):
+            continue
+        m = re.search(r"^-\s+\*\*Spec:\*\*\s*(\S+)\s*$", txt, re.M)
+        if m:
+            sp_rel = m.group(1).strip()
+            stem = Path(sp_rel).stem
+            if not (main_top / sp_rel).is_file():
+                done.add(stem)
+        if m_name := re.match(r"^(.+)-\d{4}-\d{2}-\d{2}\.md$", hp.name):
+            job_stem = m_name.group(1)
+            if not (main_top / ".cjig" / "specs" / f"{job_stem}.md").is_file():
+                done.add(job_stem)
+    return done
+
+
+def _under_way_spec_stems(jobs: dict[str, Any]) -> set[str]:
+    out: set[str] = set()
+    for jname, jcfg in jobs.items():
+        if isinstance(jcfg, dict):
+            sp = str(jcfg.get("spec", "") or "").strip()
+            if sp:
+                out.add(Path(sp).stem)
+            out.add(jname)
+    return out
+
+
+def derive_roadmap_view(main_top: Path, jobs: dict[str, Any], parsed: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Compute derived states (waiting/under way/done, open/taken/done + blocked, current/next/done/empty)."""
+    if parsed is None:
+        _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+
+    done_specs = _completed_spec_stems(main_top)
+    active_specs = _under_way_spec_stems(jobs)
+
+    entry_states: dict[str, str] = {}
+    for ekey in parsed["all_entries"]:
+        if ekey.startswith("staged:"):
+            entry_states[ekey] = "waiting"
+        else:
+            stem = ekey.split(":", 1)[1]
+            if stem in active_specs:
+                entry_states[ekey] = "under way"
+            elif stem in done_specs and not (main_top / ".cjig" / "specs" / f"{stem}.md").is_file():
+                entry_states[ekey] = "done"
+            else:
+                entry_states[ekey] = "waiting"
+
+    scope_states: dict[str, str] = {}
+    for full_id, sc in parsed["all_scopes"].items():
+        holds = sc["holds"]
+        if not holds:
+            scope_states[full_id] = "open"
+        else:
+            sts = [entry_states[h["entry"]] for h in holds]
+            if all(s == "done" for s in sts):
+                scope_states[full_id] = "done"
+            elif any(s in {"under way", "done"} for s in sts):
+                scope_states[full_id] = "taken"
+            else:
+                scope_states[full_id] = "open"
+
+    phase_raw_done: dict[str, bool] = {}
+    for ph in parsed["phases"]:
+        empty = not ph["scopes"] and not ph["exit"]
+        if empty:
+            phase_raw_done[ph["name"]] = False
+        else:
+            scopes_done = all(scope_states[s["full_id"]] == "done" for s in ph["scopes"])
+            exits_done = all(ex["done"] for ex in ph["exit"])
+            phase_raw_done[ph["name"]] = scopes_done and exits_done
+
+    def ref_is_done(raw_ref: str) -> bool:
+        r = raw_ref.strip()
+        if r in phase_raw_done:
+            return phase_raw_done[r]
+        if r in scope_states:
+            return scope_states[r] == "done"
+        if r in parsed["short_scope_map"] and len(parsed["short_scope_map"][r]) == 1:
+            return scope_states[parsed["short_scope_map"][r][0]] == "done"
+        if r in entry_states:
+            return entry_states[r] == "done"
+        if r in parsed["stem_to_entry"]:
+            return entry_states[parsed["stem_to_entry"][r]] == "done"
+        if r.endswith(".md") and f"staged:{r}" in entry_states:
+            return entry_states[f"staged:{r}"] == "done"
+        if "/" in r:
+            parts = r.split("/")
+            tail = parts[-1]
+            if tail in entry_states:
+                return entry_states[tail] == "done"
+            if tail in parsed["stem_to_entry"]:
+                return entry_states[parsed["stem_to_entry"][tail]] == "done"
+        return r in done_specs and not (main_top / ".cjig" / "specs" / f"{r}.md").is_file()
+
+    phase_views: list[dict[str, Any]] = []
+    assigned_current = False
+    phase_blocked_map: dict[str, bool] = {}
+    for ph in parsed["phases"]:
+        pname = ph["name"]
+        empty = not ph["scopes"] and not ph["exit"]
+        p_blocked = any(not ref_is_done(a) for a in ph["after"])
+        phase_blocked_map[pname] = p_blocked
+        if empty:
+            pstate = "empty"
+        elif phase_raw_done[pname]:
+            pstate = "done"
+        elif not p_blocked and not assigned_current:
+            pstate = "current"
+            assigned_current = True
+        else:
+            pstate = "next"
+        phase_views.append({**ph, "state": pstate, "blocked": p_blocked})
+
+    def build_scope_view(sc: dict[str, Any], phase_blocked: bool) -> dict[str, Any]:
+        s_blocked = phase_blocked or any(not ref_is_done(a) for a in sc["after"])
+        holds_view: list[dict[str, Any]] = []
+        for h in sc["holds"]:
+            ekey = h["entry"]
+            e_blocked = s_blocked or any(not ref_is_done(a) for a in h["after"])
+            holds_view.append({
+                "entry": ekey,
+                "state": entry_states[ekey],
+                "blocked": e_blocked,
+                "after": list(h["after"]),
+                "note": h.get("note", ""),
+            })
+        return {
+            **sc,
+            "state": scope_states[sc["full_id"]],
+            "blocked": s_blocked,
+            "holds": holds_view,
+        }
+
+    out_phases: list[dict[str, Any]] = []
+    for pv in phase_views:
+        sc_views = [build_scope_view(sc, pv["blocked"]) for sc in pv["scopes"]]
+        out_phases.append({**pv, "scopes": sc_views})
+
+    out_unphased_scopes = [build_scope_view(sc, False) for sc in parsed["no_phase_scopes"]]
+    out_loose_entries = [
+        {
+            "entry": e["entry"],
+            "state": entry_states[e["entry"]],
+            "blocked": any(not ref_is_done(a) for a in e["after"]),
+            "after": list(e["after"]),
+            "note": e.get("note", ""),
+        }
+        for e in parsed["no_phase_entries"]
+    ]
+
+    return {
+        "products": parsed["products"],
+        "phases": out_phases,
+        "no_phase": {
+            "scopes": out_unphased_scopes,
+            "entries": out_loose_entries,
+        },
+    }
+
+
+def is_staged_held_in_roadmap(main_top: Path, staged_name: str) -> bool:
+    try:
+        _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+    except CjigError:
+        return False
+    return f"staged:{staged_name}" in parsed["all_entries"]
+
+
+def update_spec_scope_header(spec_path: Path, new_scope: str) -> None:
+    if not spec_path.is_file():
+        return
+    txt = spec_path.read_text(encoding="utf-8")
+    lines = txt.splitlines()
+    for idx, ln in enumerate(lines):
+        if ln.startswith("## "):
+            break
+        if re.match(r"^Scope:\s*", ln):
+            lines[idx] = f"Scope: {new_scope}"
+            spec_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+            return
+    insert_at = 1 if lines and lines[0].startswith("# ") else 0
+    prefix = lines[:insert_at]
+    suffix = lines[insert_at:]
+    merged = [*prefix, "", f"Scope: {new_scope}", *( [""] if suffix and suffix[0].strip() != "" else [] ), *suffix]
+    spec_path.write_text("\n".join(merged).rstrip() + "\n", encoding="utf-8")
+
+
+def rewrite_held_staged_to_spec(main_top: Path, staged_name: str, spec_stem: str, after_stems: list[str]) -> None:
+    """When `cjig staging resolve` turns a held staged:<file> into .cjig/specs/<stem>.md, update roadmap.json."""
+    rm_fp = main_top / ".cjig" / "roadmap.json"
+    if not rm_fp.is_file():
+        return
+    raw_doc, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+    old_key = f"staged:{staged_name}"
+    new_key = f"spec:{spec_stem}"
+    if old_key not in parsed["all_entries"]:
+        return
+
+    holder_scope = parsed["all_entries"][old_key]["holder"]
+
+    def rewrite_after_list(alist: list[str]) -> list[str]:
+        out: list[str] = []
+        for a in alist:
+            if a in {old_key, staged_name}:
+                out.append(new_key)
+            else:
+                out.append(a)
+        return out
+
+    def rewrite_holds_list(hlist: list[Any]) -> list[Any]:
+        new_h: list[Any] = []
+        for item in hlist:
+            norm = normalize_entry_item(item)
+            if norm["entry"] == old_key:
+                norm["entry"] = new_key
+                for st in after_stems:
+                    cand = parsed["stem_to_entry"].get(st, st)
+                    if cand not in norm["after"] and st not in norm["after"]:
+                        norm["after"].append(st)
+            else:
+                norm["after"] = rewrite_after_list(norm["after"])
+            new_h.append(serialize_entry_item(norm))
+        return new_h
+
+    for ph in raw_doc.get("phases", []):
+        ph["after"] = rewrite_after_list(ph.get("after", []))
+        for sc in ph.get("scopes", []):
+            sc["after"] = rewrite_after_list(sc.get("after", []))
+            sc["holds"] = rewrite_holds_list(sc.get("holds", []))
+
+    new_np: list[Any] = []
+    for item in raw_doc.get("no_phase", []):
+        if isinstance(item, dict) and "id" in item:
+            item["after"] = rewrite_after_list(item.get("after", []))
+            item["holds"] = rewrite_holds_list(item.get("holds", []))
+            new_np.append(item)
+        else:
+            norm = normalize_entry_item(item)
+            if norm["entry"] == old_key:
+                norm["entry"] = new_key
+                for st in after_stems:
+                    if st not in norm["after"]:
+                        norm["after"].append(st)
+            else:
+                norm["after"] = rewrite_after_list(norm["after"])
+            new_np.append(serialize_entry_item(norm))
+    raw_doc["no_phase"] = new_np
+
+    validate_roadmap_doc(raw_doc)
+    write_json(rm_fp, raw_doc)
+    spec_fp = main_top / ".cjig" / "specs" / f"{spec_stem}.md"
+    update_spec_scope_header(spec_fp, holder_scope)
+
+
+def unsatisfied_dependencies(
+    main_top: Path,
+    jobs: dict[str, Any],
+    spec_rel: str,
+    explicit_after: list[str] | None = None,
+) -> list[str]:
+    """Check R8 across open jobs, unopened waiting specs, staged files, and roadmap scopes/phases."""
+    reasons: list[str] = []
+    spec_stem = Path(spec_rel).stem if spec_rel else ""
+    deps: list[str] = list(explicit_after or [])
+
+    if spec_rel and (main_top / spec_rel).is_file():
+        hdrs = extract_spec_headers((main_top / spec_rel).read_text(encoding="utf-8", errors="ignore"))
+        for a in hdrs["after"]:
+            if a not in deps:
+                deps.append(a)
+
+    parsed: dict[str, Any] | None = None
+    view: dict[str, Any] | None = None
+    if (main_top / ".cjig" / "roadmap.json").is_file():
+        try:
+            _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+            view = derive_roadmap_view(main_top, jobs, parsed)
+        except CjigError as exc:
+            reasons.append(str(exc))
+            return reasons
+
+    if parsed is not None and spec_stem:
+        ekey = f"spec:{spec_stem}"
+        if ekey in parsed["all_entries"]:
+            ent = parsed["all_entries"][ekey]
+            for a in ent["after"]:
+                if a not in deps:
+                    deps.append(a)
+            holder = ent["holder"]
+            if holder != "No phase" and holder in parsed["all_scopes"]:
+                sc = parsed["all_scopes"][holder]
+                for sa in sc["after"]:
+                    if sa not in deps:
+                        deps.append(sa)
+                if sc["phase"] != "No phase":
+                    for ph in parsed["phases"]:
+                        if ph["name"] == sc["phase"]:
+                            for pa in ph["after"]:
+                                if pa not in deps:
+                                    deps.append(pa)
+
+    done_specs = _completed_spec_stems(main_top)
+    inbound_staged, _ = collect_inbound_staged(main_top)
+    staged_names = {it["name"] for it in inbound_staged}
+
+    phase_state_map = {p["name"]: p["state"] for p in (view["phases"] if view else [])}
+    scope_state_map: dict[str, str] = {}
+    if view is not None:
+        for p in view["phases"]:
+            for s in p["scopes"]:
+                scope_state_map[s["full_id"]] = s["state"]
+        for s in view["no_phase"]["scopes"]:
+            scope_state_map[s["full_id"]] = s["state"]
+
+    for raw_dep in deps:
+        dep = raw_dep.strip()
+        if not dep:
+            continue
+        if dep in jobs:
+            reasons.append(f"upstream job '{dep}' is still open")
+            continue
+        if dep in phase_state_map:
+            if phase_state_map[dep] != "done":
+                reasons.append(f"upstream phase '{dep}' is '{phase_state_map[dep]}', not 'done'")
+            continue
+        if dep in scope_state_map:
+            if scope_state_map[dep] != "done":
+                reasons.append(f"upstream scope '{dep}' is '{scope_state_map[dep]}', not 'done'")
+            continue
+        if parsed and dep in parsed["short_scope_map"] and len(parsed["short_scope_map"][dep]) == 1:
+            fid = parsed["short_scope_map"][dep][0]
+            if scope_state_map.get(fid) != "done":
+                reasons.append(f"upstream scope '{fid}' is '{scope_state_map.get(fid)}', not 'done'")
+            continue
+
+        if dep.startswith("staged:"):
+            sname = dep[len("staged:") :]
+            reasons.append(f"upstream staged entry 'staged:{sname}' has not been resolved and merged")
+            continue
+
+        clean_stem = dep[len("spec:") :] if dep.startswith("spec:") else dep
+        if clean_stem.endswith(".md"):
+            clean_stem = clean_stem[:-3]
+
+        if parsed and clean_stem in parsed["stem_to_entry"]:
+            mapped = parsed["stem_to_entry"][clean_stem]
+            if mapped.startswith("staged:"):
+                reasons.append(f"upstream staged dependency '{mapped}' is not yet resolved and merged")
+                continue
+
+        if f"{clean_stem}.md" in staged_names:
+            reasons.append(f"upstream staged file '{clean_stem}.md' is still in staging")
+            continue
+        if clean_stem in jobs:
+            reasons.append(f"upstream job '{clean_stem}' is still open")
+            continue
+        if (main_top / ".cjig" / "specs" / f"{clean_stem}.md").is_file():
+            reasons.append(f"upstream spec '{clean_stem}' is waiting on trunk (not yet opened and merged)")
+            continue
+        # Check partial-only handoffs
+        hdir = main_top / ".cjig" / "handoffs"
+        if hdir.is_dir():
+            partial_notes = list(hdir.glob(f"{clean_stem.replace('/', '-')}-*.md"))
+            if partial_notes and clean_stem not in done_specs:
+                reasons.append(f"upstream '{clean_stem}' has only a partial handoff on trunk")
+
+    return reasons
+
+
+def retarget_roadmap_touches_on_rename(main_top: Path, trunk: str, branch: str) -> list[str]:
+    """Update scope 'touches' entries in .cjig/roadmap.json when docs/ pages are renamed in a merged job."""
+    rm_fp = main_top / ".cjig" / "roadmap.json"
+    if not rm_fp.is_file():
+        return []
+    diff_p = run_git(main_top, "diff", "-M", "--name-status", f"{trunk}...{branch}")
+    renames: dict[str, str] = {}
+    for ln in diff_p.stdout.splitlines():
+        parts = ln.split("\t")
+        if len(parts) >= 3 and parts[0].startswith("R") and parts[1].startswith("docs/") and parts[2].startswith("docs/"):
+            renames[parts[1].strip()] = parts[2].strip()
+    if not renames:
+        return []
+
+    raw_doc = json.loads(rm_fp.read_text(encoding="utf-8"))
+    updated: list[str] = []
+    all_scope_lists = [*(ph.get("scopes", []) for ph in raw_doc.get("phases", [])), [x for x in raw_doc.get("no_phase", []) if isinstance(x, dict) and "id" in x]]
+    for sc_list in all_scope_lists:
+        for sc in sc_list:
+            touches = sc.get("touches", [])
+            new_t = [renames.get(t, t) for t in touches]
+            if new_t != touches:
+                sc["touches"] = new_t
+                updated.append(sc.get("id", "scope"))
+    if updated:
+        write_json(rm_fp, raw_doc)
+    return updated
+
+
+def check_roadmap_commit_rules(
+    top: Path,
+    main_top: Path,
+    trunk: str,
+    in_main_checkout: bool,
+    merging: bool,
+    changes: list[tuple[str, str]],
+    staged_file_text_fn: Callable[[Path, str], str],
+) -> list[str]:
+    """Enforce roadmap schema, duplicate keys, touches, Scope<->holds sync, dropped scopes, STAGED_CITE, and held staging."""
+    errors: list[str] = []
+    changed_paths = {rel for _, rel in changes}
+    deleted_paths = {rel for st, rel in changes if st == "D"}
+    added_or_mod = {rel for st, rel in changes if st != "D"}
+
+    # 1. STAGED_CITE: forbid committed docs/ or .cjig/specs/ citing transient .cjig/staging/<file>.md
+    against = trunk if merging else "HEAD"
+    for st, rel in changes:
+        if st == "D":
+            continue
+        if (rel.startswith("docs/") or rel.startswith(".cjig/specs/")) and rel.endswith(".md"):
+            new_txt = staged_file_text_fn(top, rel)
+            old_txt = (git_show_text(top, f"{against}:{rel}") or "") if st != "A" else ""
+            old_lines = set(old_txt.splitlines())
+            in_fence = False
+            for lineno, ln in enumerate(new_txt.splitlines(), 1):
+                if ln.strip().startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence or ln in old_lines:
+                    continue
+                if m := re.search(r"\.cjig/staging/[A-Za-z0-9_.-]+\.md\b", ln):
+                    errors.append(
+                        f"STAGED_CITE: {rel}:{lineno} cites transient staging path '{m.group(0)}' (resolve to .cjig/specs/ or docs/ first)"
+                    )
+
+    if not in_main_checkout:
+        return errors
+
+    roadmap_relevant = bool(
+        changed_paths & {".cjig/roadmap.json"}
+        or any(r.startswith((".cjig/specs/", ".cjig/staging/", ".cjig/handoffs/", "docs/")) for r in changed_paths)
+    )
+    if not roadmap_relevant:
+        return errors
+
+    def staged_or_disk_exists(rel: str) -> bool:
+        if rel in deleted_paths:
+            return False
+        if rel in added_or_mod:
+            return True
+        return (top / rel).is_file()
+
+    def read_staged_or_disk(rel: str) -> str:
+        if rel in added_or_mod:
+            return staged_file_text_fn(top, rel)
+        fp = top / rel
+        return fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else ""
+
+    # 2. Parse & validate .cjig/roadmap.json strictly (rejecting duplicate JSON keys!)
+    parsed: dict[str, Any] | None = None
+    if staged_or_disk_exists(".cjig/roadmap.json"):
+        raw_rm = read_staged_or_disk(".cjig/roadmap.json")
+        try:
+            rm_doc = loads_strict_json(raw_rm, ".cjig/roadmap.json")
+            parsed = validate_roadmap_doc(rm_doc, doc_exists_fn=staged_or_disk_exists)
+        except CjigError as exc:
+            errors.append(str(exc))
+            return errors
+
+    if parsed is None:
+        return errors
+
+    # 3. Unheld tracked .cjig/staging/ files check
+    ls_stg = run_git(top, "ls-files", "--cached", ".cjig/staging")
+    tracked_staging = {ln.strip() for ln in ls_stg.stdout.splitlines() if ln.strip()}
+    for st, rel in changes:
+        if rel.startswith(".cjig/staging/"):
+            if st == "D":
+                tracked_staging.discard(rel)
+            else:
+                tracked_staging.add(rel)
+    for rel in sorted(tracked_staging):
+        fname = Path(rel).name
+        if fname == ".gitignore":
+            continue
+        if f"staged:{fname}" not in parsed["all_entries"]:
+            errors.append(
+                f"unheld staging file '{rel}' is tracked in git without being held in .cjig/roadmap.json "
+                f"(run 'cjig roadmap hold <scope> staged:{fname}' or 'cjig staging resolve {fname}')"
+            )
+
+    # 4. Collect live .cjig/specs/*.md and .cjig/handoffs/*.md (reflecting staged index)
+    live_specs: dict[str, str] = {}
+    specs_dir = top / ".cjig" / "specs"
+    if specs_dir.is_dir():
+        for sp in sorted(specs_dir.glob("*.md")):
+            rel = sp.relative_to(top).as_posix()
+            if rel not in deleted_paths:
+                live_specs[sp.stem] = read_staged_or_disk(rel)
+    for rel in sorted(added_or_mod):
+        if rel.startswith(".cjig/specs/") and rel.endswith(".md"):
+            live_specs[Path(rel).stem] = read_staged_or_disk(rel)
+
+    live_handoffs: dict[str, str] = {}
+    handoffs_dir = top / ".cjig" / "handoffs"
+    if handoffs_dir.is_dir():
+        for hp in sorted(handoffs_dir.glob("*.md")):
+            rel = hp.relative_to(top).as_posix()
+            if rel not in deleted_paths:
+                live_handoffs[rel] = read_staged_or_disk(rel)
+    for rel in sorted(added_or_mod):
+        if rel.startswith(".cjig/handoffs/") and rel.endswith(".md"):
+            live_handoffs[rel] = read_staged_or_disk(rel)
+
+    done_stems: set[str] = set()
+    for rel, htxt in live_handoffs.items():
+        if re.search(r"^-\s+\*\*Partial:\*\*\s*yes\s*$", htxt, re.M):
+            continue
+        if m := re.search(r"^-\s+\*\*Spec:\*\*\s*(\S+)\s*$", htxt, re.M):
+            st_stem = Path(m.group(1).strip()).stem
+            if st_stem not in live_specs:
+                done_stems.add(st_stem)
+        if m_n := re.match(r"^(.+)-\d{4}-\d{2}-\d{2}\.md$", Path(rel).name):
+            if m_n.group(1) not in live_specs:
+                done_stems.add(m_n.group(1))
+
+    # 5. Two-way Scope: <-> holds invariant
+    for ekey, ent in parsed["all_entries"].items():
+        holder = ent["holder"]
+        if not ekey.startswith("spec:"):
+            continue
+        stem = ekey.split(":", 1)[1]
+        if stem in done_stems and stem not in live_specs:
+            continue
+        if stem not in live_specs:
+            errors.append(
+                f"Scope/holds mismatch: roadmap scope '{holder}' holds '{ekey}', but '.cjig/specs/{stem}.md' does not exist"
+            )
+            continue
+        hdrs = extract_spec_headers(live_specs[stem])
+        spec_scope = hdrs["scope"] or "No phase"
+        if spec_scope != holder:
+            errors.append(
+                f"Scope/holds mismatch: '.cjig/specs/{stem}.md' has 'Scope: {spec_scope}' while roadmap holds '{ekey}' under '{holder}'"
+            )
+
+    for stem, stxt in sorted(live_specs.items()):
+        hdrs = extract_spec_headers(stxt)
+        spec_scope = hdrs["scope"]
+        if not spec_scope or spec_scope == "No phase":
+            continue
+        ekey = f"spec:{stem}"
+        if spec_scope not in parsed["all_scopes"]:
+            errors.append(
+                f"Scope/holds mismatch: '.cjig/specs/{stem}.md' cites nonexistent roadmap scope '{spec_scope}'"
+            )
+        elif parsed["all_entries"].get(ekey, {}).get("holder") != spec_scope:
+            errors.append(
+                f"Scope/holds mismatch: '.cjig/specs/{stem}.md' cites 'Scope: {spec_scope}', which does not hold '{ekey}' in .cjig/roadmap.json"
+            )
+
+    # 6. Dropped/renamed scope protection across specs/ and handoffs/
+    if ".cjig/roadmap.json" in changed_paths:
+        old_rm_txt = git_show_text(main_top, f"{trunk}:.cjig/roadmap.json")
+        if old_rm_txt:
+            try:
+                old_parsed = validate_roadmap_doc(json.loads(old_rm_txt))
+                dropped_scopes = set(old_parsed["all_scopes"]) - set(parsed["all_scopes"])
+                for dropped in sorted(dropped_scopes):
+                    for stem, stxt in sorted(live_specs.items()):
+                        if extract_spec_headers(stxt)["scope"] == dropped:
+                            errors.append(
+                                f"dropped scope '{dropped}' is still cited by '.cjig/specs/{stem}.md'; re-point it in the same commit"
+                            )
+                    for rel, htxt in sorted(live_handoffs.items()):
+                        if re.search(rf"^-\s+\*\*Scope:\*\*\s*{re.escape(dropped)}\s*$", htxt, re.M):
+                            errors.append(
+                                f"dropped scope '{dropped}' is still cited by handoff note '{rel}'; re-point it in the same commit"
+                            )
+            except Exception:
+                pass
+
+    return errors
+
+
+def _entry_topo_layers(holds: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    if not holds:
+        return []
+    by_key = {h["entry"]: h for h in holds}
+    stem_map: dict[str, str] = {}
+    for k in by_key:
+        st = k.split(":", 1)[1]
+        if st.endswith(".md"):
+            st = st[:-3]
+        stem_map[st] = k
+
+    local_deps: dict[str, set[str]] = {}
+    for k, h in by_key.items():
+        ds: set[str] = set()
+        for a in h.get("after", []):
+            if a in by_key:
+                ds.add(a)
+            elif a in stem_map:
+                ds.add(stem_map[a])
+            elif a.endswith(".md") and a[:-3] in stem_map:
+                ds.add(stem_map[a[:-3]])
+        local_deps[k] = ds
+
+    depth: dict[str, int] = {}
+
+    def get_depth(k: str, seen: set[str]) -> int:
+        if k in depth:
+            return depth[k]
+        if k in seen or not local_deps[k]:
+            depth[k] = 0
+            return 0
+        d = 1 + max(get_depth(dep, seen | {k}) for dep in local_deps[k])
+        depth[k] = d
+        return d
+
+    for k in by_key:
+        get_depth(k, set())
+
+    max_d = max(depth.values(), default=0)
+    layers: list[list[dict[str, Any]]] = [[] for _ in range(max_d + 1)]
+    for h in holds:
+        layers[depth[h["entry"]]].append(h)
+    return layers
+
+
+def render_roadmap_summary(
+    view: dict[str, Any],
+    *,
+    phase_filter: str | None = None,
+    type_filter: str | None = None,
+    state_filter: str | None = None,
+    label_filter: str | None = None,
+) -> str:
+    lines: list[str] = []
+    for ph in view["phases"]:
+        if phase_filter and ph["name"].lower() != phase_filter.lower():
+            continue
+        if type_filter and ph["type"].lower() != type_filter.lower():
+            continue
+        blk_tag = ", blocked" if ph["blocked"] else ""
+        after_tag = f" (after: {', '.join(ph['after'])})" if ph["after"] else ""
+        lines.append(f"Phase: {ph['name']} [{ph['type']} | {ph['state']}{blk_tag}]{after_tag}")
+        for sc in ph["scopes"]:
+            if state_filter and sc["state"].lower() != state_filter.lower():
+                continue
+            if label_filter and label_filter not in sc.get("labels", []):
+                continue
+            s_blk = ", blocked" if sc["blocked"] else ""
+            s_after = f" after=[{', '.join(sc['after'])}]" if sc["after"] else ""
+            lines.append(f"  Scope {sc['full_id']} [{sc['state']}{s_blk}]{s_after}: {sc.get('text', '')}".rstrip(": "))
+            for h in sc["holds"]:
+                h_blk = ", blocked" if h["blocked"] else ""
+                h_after = f" <- after [{', '.join(h['after'])}]" if h["after"] else ""
+                lines.append(f"    - {h['entry']} ({h['state']}{h_blk}){h_after}")
+        for ex in ph["exit"]:
+            mark = "x" if ex["done"] else " "
+            lines.append(f"  Exit [{mark}]: {ex['text']}")
+
+    np_scopes = view["no_phase"]["scopes"]
+    np_entries = view["no_phase"]["entries"]
+    if not phase_filter and not type_filter and (np_scopes or np_entries):
+        lines.append("No phase:")
+        for sc in np_scopes:
+            if state_filter and sc["state"].lower() != state_filter.lower():
+                continue
+            if label_filter and label_filter not in sc.get("labels", []):
+                continue
+            s_blk = ", blocked" if sc["blocked"] else ""
+            lines.append(f"  Scope {sc['full_id']} [{sc['state']}{s_blk}]: {sc.get('text', '')}".rstrip(": "))
+            for h in sc["holds"]:
+                h_blk = ", blocked" if h["blocked"] else ""
+                h_after = f" <- after [{', '.join(h['after'])}]" if h["after"] else ""
+                lines.append(f"    - {h['entry']} ({h['state']}{h_blk}){h_after}")
+        for e in np_entries:
+            e_blk = ", blocked" if e["blocked"] else ""
+            e_after = f" <- after [{', '.join(e['after'])}]" if e["after"] else ""
+            lines.append(f"  - {e['entry']} ({e['state']}{e_blk}){e_after}")
+
+    return "\n".join(lines) if lines else "Roadmap is empty."
+
+
+def render_roadmap_ascii(view: dict[str, Any], width: int = 100) -> str:
+    """Render ASCII topological dependency box chart across phases, scopes, and intra-scope DAGs."""
+    lines: list[str] = []
+
+    def render_scope_box(sc: dict[str, Any]) -> list[str]:
+        s_blk = "|blocked" if sc["blocked"] else ""
+        hdr = f"{sc['full_id']} [{sc['state']}{s_blk}]"
+        layers = _entry_topo_layers(sc["holds"])
+        col_strs: list[str] = []
+        for layer in layers:
+            cells = [
+                f"[{h['entry']} ({h['state']}{'|blk' if h['blocked'] else ''})]"
+                for h in layer
+            ]
+            col_strs.append(" + ".join(cells))
+        dag_line = " --> ".join(col_strs) if col_strs else "(no held entries)"
+        inner_w = min(max(len(hdr), len(dag_line), 24), max(40, width - 6))
+        border = "+" + "-" * (inner_w + 2) + "+"
+        out = [
+            f"  {border}",
+            f"  | {hdr.ljust(inner_w)} |",
+            f"  | {dag_line.ljust(inner_w)} |",
+            f"  {border}",
+        ]
+        if sc["after"]:
+            out.insert(0, f"  waits on: {', '.join(sc['after'])}")
+        return out
+
+    for ph in view["phases"]:
+        blk = "|blocked" if ph["blocked"] else ""
+        lines.append(f"=== {ph['name']} ({ph['type']} | {ph['state']}{blk}) ===")
+        if not ph["scopes"]:
+            lines.append("  (no scopes)")
+        for sc in ph["scopes"]:
+            lines.extend(render_scope_box(sc))
+        lines.append("")
+
+    if view["no_phase"]["scopes"] or view["no_phase"]["entries"]:
+        lines.append("=== No phase ===")
+        for sc in view["no_phase"]["scopes"]:
+            lines.extend(render_scope_box(sc))
+        for e in view["no_phase"]["entries"]:
+            e_after = f" (after: {', '.join(e['after'])})" if e["after"] else ""
+            lines.append(f"  * [{e['entry']} ({e['state']})]{e_after}")
+    return "\n".join(lines).rstrip() if lines else "Roadmap is empty."
+
+
+def roadmap_next_steps(main_top: Path, jobs: dict[str, Any]) -> list[str]:
+    """Walk phases up to 'current' first, then loose staged/specs, and finally 'No phase' items last."""
+    hints: list[str] = []
+    if not (main_top / ".cjig" / "roadmap.json").is_file():
+        return hints
+    try:
+        _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+        view = derive_roadmap_view(main_top, jobs, parsed)
+    except CjigError as exc:
+        return [f"roadmap error: {exc}"]
+
+    # 1. Active unblocked phases up to 'current'
+    for ph in view["phases"]:
+        if ph["state"] in {"done", "empty"} or ph["blocked"]:
+            continue
+        for sc in ph["scopes"]:
+            if sc["state"] == "done" or sc["blocked"]:
+                continue
+            for h in sc["holds"]:
+                if h["state"] == "waiting" and not h["blocked"]:
+                    ekey = h["entry"]
+                    if ekey.startswith("spec:"):
+                        stem = ekey.split(":", 1)[1]
+                        hints.append(
+                            f"roadmap next ({sc['full_id']}): cjig open {stem} --spec .cjig/specs/{stem}.md"
+                        )
+                        return hints
+                    sname = ekey.split(":", 1)[1]
+                    hints.append(
+                        f"roadmap next ({sc['full_id']}): cjig staging resolve {sname}"
+                    )
+                    return hints
+        if ph["state"] == "current":
+            break
+
+    # 2. Unheld waiting specs on trunk (if unblocked)
+    specs_dir = main_top / ".cjig" / "specs"
+    held_spec_stems = {
+        k.split(":", 1)[1] for k in parsed["all_entries"] if k.startswith("spec:")
+    }
+    active_stems = _under_way_spec_stems(jobs)
+    if specs_dir.is_dir():
+        for sp in sorted(specs_dir.glob("*.md")):
+            if sp.stem not in held_spec_stems and sp.stem not in active_stems:
+                unsat = unsatisfied_dependencies(main_top, jobs, f".cjig/specs/{sp.name}")
+                if not unsat:
+                    hints.append(f"waiting spec: cjig open {sp.stem} --spec .cjig/specs/{sp.name}")
+                    return hints
+
+    # 3. 'No phase' scopes and entries offered LAST (asking which phase they belong in)
+    for sc in view["no_phase"]["scopes"]:
+        if sc["state"] != "done":
+            hints.append(
+                f"unphased scope '{sc['full_id']}' waiting for phase placement: "
+                f"run 'cjig roadmap place {sc['id']} <phase>' (or open after placing)"
+            )
+            return hints
+    for e in view["no_phase"]["entries"]:
+        if e["state"] == "waiting" and not e["blocked"]:
+            hints.append(
+                f"unphased entry '{e['entry']}' in No phase: place in a scope via 'cjig roadmap hold <phase>/<scope> {e['entry']}'"
+            )
+            return hints
+
+    return hints
+
+
+def _canonicalize_entry_arg(main_top: Path, raw_arg: str) -> tuple[str, list[str]]:
+    """Normalize CLI entry argument into ('staged:<file.md>' | 'spec:<stem>', auto_after_list)."""
+    s = raw_arg.strip()
+    if s.startswith("staged:") or (s.endswith(".md") and not s.startswith(".cjig/specs/")):
+        fname = s[len("staged:") :] if s.startswith("staged:") else Path(s).name
+        if not fname.endswith(".md"):
+            fname = f"{fname}.md"
+        local_stg = main_top / ".cjig" / "staging" / fname
+        fb_cand = feedback_dir() / fname
+        if not local_stg.is_file() and fb_cand.is_file():
+            local_stg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fb_cand, local_stg)
+            fb_cand.unlink(missing_ok=True)
+        if not local_stg.is_file():
+            raise CjigError(f"staged file not found: .cjig/staging/{fname}")
+        rec = read_staged(local_stg)
+        return f"staged:{fname}", list(rec.get("after", []))
+
+    stem = s[len("spec:") :] if s.startswith("spec:") else Path(s).stem
+    if stem.endswith(".md"):
+        stem = stem[:-3]
+    spec_fp = main_top / ".cjig" / "specs" / f"{stem}.md"
+    if not spec_fp.is_file():
+        raise CjigError(f"spec file not found: .cjig/specs/{stem}.md")
+    hdrs = extract_spec_headers(spec_fp.read_text(encoding="utf-8", errors="ignore"))
+    return f"spec:{stem}", list(hdrs["after"])
+
+
+def _sync_held_files_on_disk(main_top: Path, parsed: dict[str, Any]) -> None:
+    """Sync held specs' Scope: headers and `git add -f` held staged files (`finish_held`)."""
+    for ekey, ent in parsed["all_entries"].items():
+        holder = ent["holder"]
+        if ekey.startswith("spec:"):
+            stem = ekey.split(":", 1)[1]
+            spec_fp = main_top / ".cjig" / "specs" / f"{stem}.md"
+            if spec_fp.is_file():
+                update_spec_scope_header(spec_fp, holder)
+        elif ekey.startswith("staged:"):
+            fname = ekey.split(":", 1)[1]
+            stg_fp = main_top / ".cjig" / "staging" / fname
+            if not stg_fp.is_file() and (feedback_dir() / fname).is_file():
+                stg_fp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(feedback_dir() / fname, stg_fp)
+                (feedback_dir() / fname).unlink(missing_ok=True)
+            if stg_fp.is_file():
+                run_git(main_top, "add", "-f", f".cjig/staging/{fname}", check=False)
+
+
+def cmd_roadmap(args: argparse.Namespace) -> int:
+    top, main_top, common = find_git_roots()
+    trunk, _, _, jobs = load_board(main_top)
+    rm_fp = main_top / ".cjig" / "roadmap.json"
+    draft_fp = common / "cjig" / "roadmap-draft.json"
+
+    if args.draft:
+        if top.resolve() != main_top.resolve():
+            die("run 'cjig roadmap --draft' on trunk")
+        raw_doc, _ = load_roadmap_from_disk(main_top, validate_docs=False)
+        write_json(draft_fp, raw_doc)
+        print(str(draft_fp))
+        return 0
+
+    if args.edit:
+        if top.resolve() != main_top.resolve():
+            die("run 'cjig roadmap --edit' on trunk")
+        src_fp = Path(args.file).expanduser().resolve() if args.file else draft_fp
+        if not src_fp.is_file():
+            die(f"roadmap draft file not found: {src_fp} (run 'cjig roadmap --draft' first)")
+        new_doc = loads_strict_json(src_fp.read_text(encoding="utf-8"), str(src_fp))
+        new_parsed = validate_roadmap_doc(new_doc, doc_exists_fn=lambda rel: (main_top / rel).is_file())
+        if rm_fp.is_file():
+            _, old_parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+            dropped = set(old_parsed["all_scopes"]) - set(new_parsed["all_scopes"])
+            for dsc in sorted(dropped):
+                for sp in (main_top / ".cjig" / "specs").glob("*.md"):
+                    if extract_spec_headers(sp.read_text(encoding="utf-8", errors="ignore"))["scope"] == dsc:
+                        die(f"cannot drop scope '{dsc}': still cited by .cjig/specs/{sp.name}")
+        write_json(rm_fp, new_doc)
+        _sync_held_files_on_disk(main_top, new_parsed)
+        if src_fp == draft_fp:
+            draft_fp.unlink(missing_ok=True)
+        print("cjig: validated and applied .cjig/roadmap.json")
+        return 0
+
+    sub = args.roadmap_cmd
+
+    if sub == "show":
+        _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+        view = derive_roadmap_view(main_top, jobs, parsed)
+        print(render_roadmap_ascii(view, width=args.width))
+        return 0
+
+    if sub == "hold":
+        if top.resolve() != main_top.resolve():
+            die("run 'cjig roadmap hold' on trunk")
+        if not args.holder or not args.entries:
+            die("usage: cjig roadmap hold <holder> <entry>... [--after <dep>...]")
+        raw_doc, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+        holder_arg = args.holder.strip()
+
+        # Resolve target holder container list & canonical holder_id
+        target_holds_list: list[Any] | None = None
+        canonical_holder = ""
+        if holder_arg == "No phase":
+            canonical_holder = "No phase"
+            target_holds_list = raw_doc.setdefault("no_phase", [])
+        elif holder_arg.startswith("No phase/"):
+            sid = holder_arg.split("/", 1)[1].strip()
+            canonical_holder = f"No phase/{sid}"
+            np_list = raw_doc.setdefault("no_phase", [])
+            for item in np_list:
+                if isinstance(item, dict) and item.get("id") == sid:
+                    target_holds_list = item.setdefault("holds", [])
+                    break
+            if target_holds_list is None:
+                new_sc: dict[str, Any] = {"id": sid, "text": args.text or "", "holds": []}
+                np_list.append(new_sc)
+                target_holds_list = new_sc["holds"]
+        elif "/" in holder_arg:
+            ph_name, sid = holder_arg.split("/", 1)
+            for ph in raw_doc.get("phases", []):
+                if ph.get("name") == ph_name:
+                    for sc in ph.get("scopes", []):
+                        if sc.get("id") == sid:
+                            canonical_holder = f"{ph_name}/{sid}"
+                            target_holds_list = sc.setdefault("holds", [])
+                            break
+                    if target_holds_list is None and args.create_scope:
+                        new_sc = {"id": sid, "text": args.text or "", "holds": []}
+                        ph.setdefault("scopes", []).append(new_sc)
+                        canonical_holder = f"{ph_name}/{sid}"
+                        target_holds_list = new_sc["holds"]
+                    break
+            if target_holds_list is None:
+                die(f"roadmap scope '{holder_arg}' not found (pass --create-scope if adding a new scope to an existing phase)")
+        else:
+            matches = parsed["short_scope_map"].get(holder_arg, [])
+            if len(matches) == 1:
+                canonical_holder = matches[0]
+                if canonical_holder.startswith("No phase/"):
+                    sid = canonical_holder.split("/", 1)[1]
+                    for item in raw_doc.get("no_phase", []):
+                        if isinstance(item, dict) and item.get("id") == sid:
+                            target_holds_list = item.setdefault("holds", [])
+                else:
+                    ph_name, sid = canonical_holder.split("/", 1)
+                    for ph in raw_doc.get("phases", []):
+                        if ph.get("name") == ph_name:
+                            for sc in ph.get("scopes", []):
+                                if sc.get("id") == sid:
+                                    target_holds_list = sc.setdefault("holds", [])
+            elif len(matches) > 1:
+                die(f"ambiguous scope '{holder_arg}': matches {', '.join(matches)}")
+            else:
+                die(f"unknown scope '{holder_arg}' (use 'No phase/<scope>' to create an unphased scope)")
+
+        assert target_holds_list is not None
+
+        def remove_existing_entry(ekey: str) -> list[str]:
+            prior_after: list[str] = []
+            for ph in raw_doc.get("phases", []):
+                for sc in ph.get("scopes", []):
+                    kept = []
+                    for h in sc.get("holds", []):
+                        n = normalize_entry_item(h)
+                        if n["entry"] == ekey:
+                            prior_after = n["after"]
+                        else:
+                            kept.append(h)
+                    sc["holds"][:] = kept
+            kept_np = []
+            for item in raw_doc.get("no_phase", []):
+                if isinstance(item, dict) and "id" in item:
+                    kept_h = []
+                    for h in item.get("holds", []):
+                        n = normalize_entry_item(h)
+                        if n["entry"] == ekey:
+                            prior_after = n["after"]
+                        else:
+                            kept_h.append(h)
+                    item["holds"][:] = kept_h
+                    kept_np.append(item)
+                else:
+                    n = normalize_entry_item(item)
+                    if n["entry"] == ekey:
+                        prior_after = n["after"]
+                    else:
+                        kept_np.append(item)
+            raw_doc["no_phase"][:] = kept_np
+            return prior_after
+
+        def rewrite_no_phase_refs(ekey: str, new_holder: str) -> None:
+            stem = ekey.split(":", 1)[1]
+            old_refs = {f"No phase/{ekey}", f"No phase/{stem}"}
+            new_ref = f"{new_holder}/{ekey}" if new_holder != "No phase" else ekey
+            for ph in raw_doc.get("phases", []):
+                ph["after"] = [new_ref if a in old_refs else a for a in ph.get("after", [])]
+                for sc in ph.get("scopes", []):
+                    sc["after"] = [new_ref if a in old_refs else a for a in sc.get("after", [])]
+                    for idx, h in enumerate(sc.get("holds", [])):
+                        n = normalize_entry_item(h)
+                        if any(a in old_refs for a in n["after"]):
+                            n["after"] = [new_ref if a in old_refs else a for a in n["after"]]
+                            sc["holds"][idx] = serialize_entry_item(n)
+
+        for raw_ent in args.entries:
+            ekey, auto_after = _canonicalize_entry_arg(main_top, raw_ent)
+            prior_after = remove_existing_entry(ekey)
+            merged_after: list[str] = []
+            for a in [*prior_after, *auto_after, *(args.after or [])]:
+                clean_a = a[:-3] if a.endswith(".md") and f"staged:{a}" not in parsed["all_entries"] else a
+                if clean_a and clean_a not in merged_after:
+                    merged_after.append(clean_a)
+            target_holds_list.append(serialize_entry_item({"entry": ekey, "after": merged_after, "note": ""}))
+            if canonical_holder != "No phase":
+                rewrite_no_phase_refs(ekey, canonical_holder)
+
+        new_parsed = validate_roadmap_doc(raw_doc, doc_exists_fn=lambda rel: (main_top / rel).is_file())
+        write_json(rm_fp, raw_doc)
+        _sync_held_files_on_disk(main_top, new_parsed)
+        print(f"cjig: held {len(args.entries)} entry(ies) under '{canonical_holder}'")
+        return 0
+
+    if sub == "unhold":
+        if top.resolve() != main_top.resolve():
+            die("run 'cjig roadmap unhold' on trunk")
+        raw_doc, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+        to_remove: set[str] = set()
+        for raw_ent in args.entries:
+            s = raw_ent.strip()
+            if s in parsed["all_entries"]:
+                to_remove.add(s)
+            elif s in parsed["stem_to_entry"]:
+                to_remove.add(parsed["stem_to_entry"][s])
+            elif f"staged:{s}" in parsed["all_entries"]:
+                to_remove.add(f"staged:{s}")
+            elif f"spec:{s}" in parsed["all_entries"]:
+                to_remove.add(f"spec:{s}")
+            else:
+                die(f"entry '{s}' is not held in .cjig/roadmap.json")
+
+        for ph in raw_doc.get("phases", []):
+            for sc in ph.get("scopes", []):
+                sc["holds"] = [h for h in sc.get("holds", []) if normalize_entry_item(h)["entry"] not in to_remove]
+        new_np = []
+        for item in raw_doc.get("no_phase", []):
+            if isinstance(item, dict) and "id" in item:
+                item["holds"] = [h for h in item.get("holds", []) if normalize_entry_item(h)["entry"] not in to_remove]
+                new_np.append(item)
+            elif normalize_entry_item(item)["entry"] not in to_remove:
+                new_np.append(item)
+        raw_doc["no_phase"] = new_np
+
+        validate_roadmap_doc(raw_doc, doc_exists_fn=lambda rel: (main_top / rel).is_file())
+        write_json(rm_fp, raw_doc)
+        for ekey in to_remove:
+            if ekey.startswith("spec:"):
+                stem = ekey.split(":", 1)[1]
+                update_spec_scope_header(main_top / ".cjig" / "specs" / f"{stem}.md", "No phase")
+            elif ekey.startswith("staged:"):
+                fname = ekey.split(":", 1)[1]
+                run_git(main_top, "rm", "--cached", "--quiet", f".cjig/staging/{fname}", check=False)
+        print(f"cjig: unheld {', '.join(sorted(to_remove))}")
+        return 0
+
+    if sub == "place":
+        if top.resolve() != main_top.resolve():
+            die("run 'cjig roadmap place' on trunk")
+        raw_doc, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+        sc_arg = args.scope.strip()
+        sid = sc_arg.split("/", 1)[1] if sc_arg.startswith("No phase/") else sc_arg
+        old_full = f"No phase/{sid}"
+        target_phase = args.target_phase.strip()
+        new_full = f"{target_phase}/{sid}"
+
+        moved_scope: dict[str, Any] | None = None
+        kept_np: list[Any] = []
+        for item in raw_doc.get("no_phase", []):
+            if isinstance(item, dict) and item.get("id") == sid:
+                moved_scope = item
+            else:
+                kept_np.append(item)
+        if moved_scope is None:
+            die(f"unphased scope '{old_full}' not found in no_phase")
+
+        dest_ph: dict[str, Any] | None = None
+        for ph in raw_doc.get("phases", []):
+            if ph.get("name") == target_phase:
+                dest_ph = ph
+                break
+        if dest_ph is None:
+            die(f"phase '{target_phase}' not found in .cjig/roadmap.json")
+
+        raw_doc["no_phase"] = kept_np
+        dest_ph.setdefault("scopes", []).append(moved_scope)
+
+        def rewrite_ref_str(r: str) -> str:
+            if r == old_full:
+                return new_full
+            if r.startswith(old_full + "/"):
+                return new_full + r[len(old_full) :]
+            return r
+
+        for ph in raw_doc.get("phases", []):
+            ph["after"] = [rewrite_ref_str(a) for a in ph.get("after", [])]
+            ph["needed_by"] = [rewrite_ref_str(a) for a in ph.get("needed_by", [])]
+            for sc in ph.get("scopes", []):
+                sc["after"] = [rewrite_ref_str(a) for a in sc.get("after", [])]
+                sc["needed_by"] = [rewrite_ref_str(a) for a in sc.get("needed_by", [])]
+                for idx, h in enumerate(sc.get("holds", [])):
+                    n = normalize_entry_item(h)
+                    n["after"] = [rewrite_ref_str(a) for a in n["after"]]
+                    sc["holds"][idx] = serialize_entry_item(n)
+
+        for item in raw_doc.get("no_phase", []):
+            if isinstance(item, dict) and "id" in item:
+                item["after"] = [rewrite_ref_str(a) for a in item.get("after", [])]
+
+        new_parsed = validate_roadmap_doc(raw_doc, doc_exists_fn=lambda rel: (main_top / rel).is_file())
+        write_json(rm_fp, raw_doc)
+        _sync_held_files_on_disk(main_top, new_parsed)
+
+        # Also update any completed handoff notes citing No phase/<sid>
+        hdir = main_top / ".cjig" / "handoffs"
+        if hdir.is_dir():
+            for hp in hdir.glob("*.md"):
+                htxt = hp.read_text(encoding="utf-8")
+                updated = re.sub(
+                    rf"^(-\s+\*\*Scope:\*\*\s*){re.escape(old_full)}\s*$",
+                    rf"\g<1>{new_full}",
+                    htxt,
+                    flags=re.M,
+                )
+                if updated != htxt:
+                    hp.write_text(updated, encoding="utf-8")
+
+        print(f"cjig: placed '{old_full}' -> '{new_full}'")
+        return 0
+
+    # Default: query (`--json` / `--id` / text summary)
+    _, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
+    view = derive_roadmap_view(main_top, jobs, parsed)
+
+    if args.json_out:
+        if args.item_id:
+            q = args.item_id.strip()
+            for ph in view["phases"]:
+                if ph["name"] == q:
+                    print(json.dumps(ph, indent=2, ensure_ascii=False))
+                    return 0
+                for sc in ph["scopes"]:
+                    if sc["full_id"] == q or sc["id"] == q:
+                        print(json.dumps(sc, indent=2, ensure_ascii=False))
+                        return 0
+                    for h in sc["holds"]:
+                        if h["entry"] == q or h["entry"].split(":", 1)[1] == q:
+                            print(json.dumps(h, indent=2, ensure_ascii=False))
+                            return 0
+            for sc in view["no_phase"]["scopes"]:
+                if sc["full_id"] == q or sc["id"] == q:
+                    print(json.dumps(sc, indent=2, ensure_ascii=False))
+                    return 0
+                for h in sc["holds"]:
+                    if h["entry"] == q or h["entry"].split(":", 1)[1] == q:
+                        print(json.dumps(h, indent=2, ensure_ascii=False))
+                        return 0
+            for e in view["no_phase"]["entries"]:
+                if e["entry"] == q or e["entry"].split(":", 1)[1] == q:
+                    print(json.dumps(e, indent=2, ensure_ascii=False))
+                    return 0
+            die(f"roadmap id '{q}' not found")
+        print(json.dumps(view, indent=2, ensure_ascii=False))
+        return 0
+
+    print(
+        render_roadmap_summary(
+            view,
+            phase_filter=args.phase,
+            type_filter=args.rtype,
+            state_filter=args.state,
+            label_filter=args.label,
+        )
+    )
+    return 0
 
 # ===== MODULE: rules_engine.py =====
 """Pre-commit, commit-msg, doc, decision, and family contract rules (R1-R8, D1-D4, F1)."""
@@ -507,7 +3331,6 @@ def check_commit_rules(top: Path, main_top: Path) -> list[str]:
     # F1: Pararepo contract_paths protection
     para_cfg = top / ".cjig" / "para.json"
     if para_cfg.exists() and matched_job is not None:
-        import json
         try:
             para = json.loads(para_cfg.read_text(encoding="utf-8"))
             cpaths = para.get("contract_paths", [])
@@ -522,6 +3345,18 @@ def check_commit_rules(top: Path, main_top: Path) -> list[str]:
                     )
         except Exception:
             pass
+
+    errors.extend(
+        check_roadmap_commit_rules(
+            top,
+            main_top,
+            trunk,
+            in_main_checkout,
+            merging,
+            changes,
+            staged_file_text,
+        )
+    )
 
     return errors
 
@@ -797,6 +3632,53 @@ def detect_t4_assertion_shrink(root: Path, base_ref: str) -> list[str]:
     flush()
     return flags
 
+
+def _parse_jsonc_lenient(raw: str) -> dict[str, Any] | None:
+    stripped = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", raw)
+    stripped = re.sub(r",\s*([}\]])", r"\1", stripped)
+    try:
+        val = json.loads(stripped)
+        return val if isinstance(val, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def check_worktree_globber_hazards(root: Path, config: dict[str, Any] | None = None) -> list[str]:
+    """Warn if tsconfig/vitest/jest/eslint configs may traverse .cjig/worktrees/<job>/."""
+    wt_root = worktrees_root(root, config)
+    try:
+        wt_rel = wt_root.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return []
+    wt_top_dir = wt_rel.split("/", 1)[0]
+
+    warnings: list[str] = []
+    for path, rel in _iter_repo_files(root):
+        name = path.name
+        if re.match(r"^tsconfig(?:\.[^/]+)?\.json$", name):
+            doc = _parse_jsonc_lenient(path.read_text(encoding="utf-8", errors="ignore"))
+            if doc is None:
+                continue
+            if isinstance(doc.get("files"), list) and "include" not in doc:
+                continue
+            excludes = [str(x) for x in doc.get("exclude", []) if isinstance(x, str)]
+            has_exclude = any(
+                ex.rstrip("/") in {wt_top_dir, wt_rel, f"**/{wt_top_dir}"}
+                or ex in {f"{wt_top_dir}/**", f"{wt_rel}/**", f"**/{wt_top_dir}/**"}
+                for ex in excludes
+            )
+            if not has_exclude:
+                warnings.append(
+                    f"warning: '{rel}' lacks '{wt_top_dir}' in \"exclude\" (open worktrees in {wt_rel}/ may be traversed by tsc)"
+                )
+        elif re.match(r"^(?:vitest|jest|eslint)\.config\.[A-Za-z0-9]+$", name):
+            txt = path.read_text(encoding="utf-8", errors="ignore")
+            if wt_top_dir not in txt and wt_rel not in txt:
+                warnings.append(
+                    f"warning: '{rel}' lacks '{wt_top_dir}' ignore pattern (open worktrees in {wt_rel}/ may be traversed)"
+                )
+    return warnings
+
 # ===== MODULE: workflow.py =====
 """Workflow commands, content-addressed review/check ledger, queue, and CLI for carbon-jig."""
 
@@ -880,11 +3762,10 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    top, main_top, common = find_git_roots()
+    top, _, common = find_git_roots()
     cjig_dir = top / ".cjig"
     plugin_root = Path(os.environ.get("CARBON_JIG_TEMPLATE_DIR", "")).resolve() if os.environ.get("CARBON_JIG_TEMPLATE_DIR") else None
     if not plugin_root or not plugin_root.is_dir():
-        # Fallback to ~/.gemini/config/plugins/carbon-jig/templates
         cand = Path.home() / ".gemini" / "config" / "plugins" / "carbon-jig" / "templates"
         if cand.is_dir():
             plugin_root = cand
@@ -904,7 +3785,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         if agents_tpl.is_file() and not (top / "AGENTS.md").exists():
             shutil.copy2(agents_tpl, top / "AGENTS.md")
     else:
-        # Minimal self-copy when invoked directly from .cjig/cjig.py
         self_file = Path(__file__).resolve()
         if self_file.name == "cjig.py" and self_file != (cjig_dir / "cjig.py").resolve():
             shutil.copy2(self_file, cjig_dir / "cjig.py")
@@ -931,10 +3811,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         write_json(jobs_path, {})
     rm_path = cjig_dir / "roadmap.json"
     if not rm_path.exists():
-        write_json(rm_path, {"phases": [], "no_phase": []})
-    for sub in ("specs", "staging", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
+        write_json(rm_path, {"products": [], "phases": [], "no_phase": []})
+    for sub in ("specs", "staging", "worktrees", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
     (cjig_dir / "staging" / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+    ensure_worktrees_gitignore(cjig_dir / "worktrees", top, tracked_init=True)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -966,7 +3847,6 @@ def cmd_rules(_args: argparse.Namespace) -> int:
 def cmd_lint(_args: argparse.Namespace) -> int:
     top, main_top, _ = find_git_roots()
     _, _, systems_doc, _ = load_board(main_top)
-    # Prefer working-tree systems.json when on trunk so edits can be checked before committing
     local_sys = top / ".cjig" / "systems.json"
     if local_sys.is_file():
         try:
@@ -987,8 +3867,8 @@ def cmd_survey(_args: argparse.Namespace) -> int:
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
     flat = flatten_systems(systems_doc)
     lint_issues = run_code_and_test_lint(top, systems_doc)
+    globber_warnings = check_worktree_globber_hazards(top, config)
 
-    # Check board-build files coverage
     board_files = [
         p.relative_to(top).as_posix()
         for p in top.rglob("*")
@@ -1002,18 +3882,19 @@ def cmd_survey(_args: argparse.Namespace) -> int:
             board_code_globs.extend(cfg.get("code", []))
     uncovered_boards = [bf for bf in board_files if not matches_any(bf, board_code_globs)]
 
-    # Check AGENTS.md budget
     agents_lines = len((top / "AGENTS.md").read_text(encoding="utf-8").splitlines()) if (top / "AGENTS.md").is_file() else 0
 
     print(f"Repository: {config.get('name', top.name)} (trunk={trunk}, risk={config.get('risk', 'R0')})")
     print(f"Systems: {len(flat)} | Open jobs: {len(jobs)} | AGENTS.md: {agents_lines} lines")
     if agents_lines > 60:
         print(f"  warning: AGENTS.md is {agents_lines} lines (target <= 45 lines; move overflow to .cjig/process.md)")
+    for gw in globber_warnings:
+        print(f"  {gw}")
     for bf in uncovered_boards:
         print(f"  board-unmapped: '{bf}' covered by no registered board page in systems.json")
     for issue in lint_issues:
         print(f"  {issue}")
-    if not lint_issues and not uncovered_boards:
+    if not lint_issues and not uncovered_boards and not globber_warnings:
         print("Survey clean.")
     return 0
 
@@ -1073,12 +3954,19 @@ def cmd_open(args: argparse.Namespace) -> int:
     trunk, config, _, jobs = load_board(main_top)
     if current_branch(main_top) != trunk:
         die(f"trunk checkout must be on '{trunk}' to open a job")
-    name = args.name
+    name = args.name.strip()
     if name in jobs:
         die(f"job '{name}' is already open")
+    validate_job_name_for_open(name, jobs)
+
     spec_fp = main_top / args.spec
     if not spec_fp.is_file():
         die(f"spec not found: {args.spec}")
+
+    # R8: enforce upstream dependencies across open jobs, unopened waiting specs, staged entries, and roadmap
+    unsat = unsatisfied_dependencies(main_top, jobs, args.spec, args.after)
+    if unsat:
+        die(f"R8: cannot open '{name}': {'; '.join(unsat)}")
 
     # Check owns collisions against all live open jobs and their branch diffs
     for oname, ocfg in jobs.items():
@@ -1109,8 +3997,20 @@ def cmd_open(args: argparse.Namespace) -> int:
                 highest = max(highest, int(held_n))
         reserved.setdefault(cname, []).append(highest + 1)
 
-    wt_path = common / "cjig" / "worktrees" / name
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_wt_record: str | None = None
+    if args.worktree:
+        raw_wt = Path(args.worktree).expanduser()
+        wt_path = raw_wt.resolve() if raw_wt.is_absolute() else (main_top / raw_wt).resolve()
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            custom_wt_record = wt_path.relative_to(main_top.resolve()).as_posix()
+        except ValueError:
+            custom_wt_record = str(wt_path)
+    else:
+        wt_root = worktrees_root(main_top, config)
+        ensure_worktrees_gitignore(wt_root, main_top, tracked_init=False)
+        wt_path = wt_root / file_safe_job_name(name)
+
     branch_exists = run_git(main_top, "rev-parse", "--verify", name).returncode == 0
     wt_args = ["worktree", "add", str(wt_path), name] if branch_exists else ["worktree", "add", "-b", name, str(wt_path), trunk]
     run_git(main_top, *wt_args, check=True)
@@ -1121,7 +4021,7 @@ def cmd_open(args: argparse.Namespace) -> int:
 
     jobs_disk = main_top / ".cjig" / "jobs.json"
     cur_jobs = json.loads(jobs_disk.read_text(encoding="utf-8")) if jobs_disk.is_file() else {}
-    cur_jobs[name] = {
+    job_rec: dict[str, Any] = {
         "spec": args.spec,
         "state": "building",
         "owns": args.owns,
@@ -1129,6 +4029,9 @@ def cmd_open(args: argparse.Namespace) -> int:
         "after": args.after,
         "reserved": reserved,
     }
+    if custom_wt_record:
+        job_rec["worktree"] = custom_wt_record
+    cur_jobs[name] = job_rec
     write_json(jobs_disk, cur_jobs)
     print(f"Opened job '{name}' at worktree: {wt_path}")
     print(f"  spec:   {args.spec}")
@@ -1169,7 +4072,6 @@ def cmd_catch_up(_args: argparse.Namespace) -> int:
     if p.returncode == 0:
         print(f"cjig: caught up cleanly with {trunk}")
         return 0
-    # Auto-resolve append-only conflicts if configured
     append_globs = list(config.get("append_files", [])) + ["CHANGELOG.md"]
     unmerged = run_git(top, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
     for rel in unmerged:
@@ -1196,7 +4098,6 @@ def cmd_queue(args: argparse.Namespace) -> int:
         print(f"cjig queue: cores={cores}, budget={budget}, slots={width}, min_cores_per_run={per_slot_width}")
         return 0
 
-    # Acquire first free slot lock in order; block on slot 0..width-1 round-robin
     slot_fds = [os.open(str(qdir / f"slot-{i}.lock"), os.O_CREAT | os.O_RDWR, 0o644) for i in range(width)]
     chosen_fd = None
     waited = False
@@ -1238,22 +4139,6 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 def _latest_review_for_job(common: Path, job: str) -> list[dict[str, Any]]:
     return [r for r in _read_jsonl(_state_dir(common) / "reviews.jsonl") if r.get("job") == job]
-
-
-def _strikes_for_job(top: Path, common: Path, job: str) -> tuple[int, int]:
-    """Return (code_blocking_strikes, open_evidence_gaps) in current part."""
-    recs = _latest_review_for_job(common, job)
-    # A committed Bug-for: <job> spec resets the 3-strike gate for one investigator round + 3 fresh strikes
-    bug_specs = [
-        p for p in (top / ".cjig" / "specs").glob("*.md")
-        if re.search(rf"^Bug-for:\s*{re.escape(job)}\s*$", p.read_text(encoding="utf-8", errors="ignore"), re.M)
-    ] if (top / ".cjig" / "specs").is_dir() else []
-    strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-    limit = 3 + (4 * len(bug_specs))
-    open_ev = int(recs[-1].get("evidence", 0)) if recs else 0
-    if recs and recs[-1].get("evidence_cleared"):
-        open_ev = 0
-    return strikes, max(0, strikes - (limit - 3)) if bug_specs else strikes
 
 
 def cmd_reviewed(args: argparse.Namespace) -> int:
@@ -1311,7 +4196,7 @@ def cmd_ruled(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, _ = load_board(main_top)
+    trunk, config, systems_doc, jobs = load_board(main_top)
     local_sys = top / ".cjig" / "systems.json"
     if local_sys.is_file():
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
@@ -1320,7 +4205,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     prior = _read_jsonl(checks_log)
     passed_hashes = {(r.get("part"), r.get("input_hash")) for r in prior if r.get("passed")}
 
-    # Determine owed parts
+    if top.resolve() == main_top.resolve() and jobs:
+        for gw in check_worktree_globber_hazards(top, config):
+            print(f"cjig: {gw}", file=sys.stderr)
+
     if args.parts:
         target_systems = args.parts
     elif args.full:
@@ -1330,7 +4218,6 @@ def cmd_check(args: argparse.Namespace) -> int:
         changed = [ln.strip() for ln in diff_p.stdout.splitlines() if ln.strip()]
         target_systems, _ = touched_systems_for_paths(changed, systems_doc)
 
-    # Always run fast cjig lint first
     lint_errs = run_code_and_test_lint(top, systems_doc)
     if lint_errs:
         for e in lint_errs:
@@ -1379,6 +4266,34 @@ def cmd_check(args: argparse.Namespace) -> int:
     return rc
 
 
+def _preserve_spec_meta_on_handoff(spec_fp: Path, note_fp: Path) -> None:
+    if not spec_fp.is_file() or not note_fp.is_file():
+        return
+    hdrs = extract_spec_headers(spec_fp.read_text(encoding="utf-8", errors="ignore"))
+    ntxt = note_fp.read_text(encoding="utf-8")
+    nlines = ntxt.splitlines()
+    has_scope = any(ln.startswith("- **Scope:**") for ln in nlines)
+    has_source = any(ln.startswith("- **Source:**") for ln in nlines)
+    extra: list[str] = []
+    if hdrs["scope"] and not has_scope:
+        extra.append(f"- **Scope:** {hdrs['scope']}")
+    if hdrs["sources"] and not has_source:
+        for src_ln in hdrs["sources"]:
+            extra.append(f"- **Source:** {src_ln}")
+    if not extra:
+        return
+    out: list[str] = []
+    inserted = False
+    for ln in nlines:
+        out.append(ln)
+        if not inserted and ln.startswith("- **Spec:**"):
+            out.extend(extra)
+            inserted = True
+    if not inserted:
+        out = [*extra, *out]
+    note_fp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, systems_doc, jobs = load_board(main_top)
@@ -1398,7 +4313,6 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     hunk_hash = compute_code_hunk_hash(top, trunk, systems_doc)
     recs = _latest_review_for_job(common, job)
-    # Paperwork-only branch changes (hunk_hash matches empty diff) need no code review!
     empty_hash = compute_code_hunk_hash(main_top, trunk, systems_doc)
     if hunk_hash != empty_hash:
         matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
@@ -1422,20 +4336,35 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                     covering_pages.append(pg)
     t4_lines = detect_t4_assertion_shrink(top, mb)
 
+    spec_meta = {"scope": "", "sources": []}
+    spec_fp = top / spec_rel
+    if not spec_fp.is_file() and (main_top / spec_rel).is_file():
+        spec_fp = main_top / spec_rel
+    if spec_fp.is_file():
+        spec_meta = extract_spec_headers(spec_fp.read_text(encoding="utf-8", errors="ignore"))
+
     date_str = dt.date.today().isoformat()
-    safe_job = job.replace("/", "-")
+    safe_job = file_safe_job_name(job)
     note_path = top / ".cjig" / "handoffs" / f"{safe_job}-{date_str}.md"
     fold_lines = [f"- [x] {pg}: verified current" for pg in covering_pages] or ["- (no system code pages touched)"]
     fold_lines.extend(t4_lines)
 
-    note_body = "\n".join([
-        f"# Handoff: {job}",
-        "",
-        f"- **Spec:** {spec_rel}",
+    meta_lines = [f"- **Spec:** {spec_rel}"]
+    if spec_meta["scope"]:
+        meta_lines.append(f"- **Scope:** {spec_meta['scope']}")
+    for src_ln in spec_meta["sources"]:
+        meta_lines.append(f"- **Source:** {src_ln}")
+    meta_lines.extend([
         f"- **Commit:** {head_sha(top)}",
         f"- **Code-Hunk-Hash:** {hunk_hash}",
         f"- **Partial:** {'yes' if args.partial else 'no'}",
-        f"- **Deferred:** none",
+        "- **Deferred:** none",
+    ])
+
+    note_body = "\n".join([
+        f"# Handoff: {job}",
+        "",
+        *meta_lines,
         "",
         "## Summary",
         "Built and verified spec deliverables.",
@@ -1458,7 +4387,7 @@ def _newest_handoff_note(repo: Path, job: str) -> tuple[Path, dict[str, str]] | 
     hdir = repo / ".cjig" / "handoffs"
     if not hdir.is_dir():
         return None
-    safe = job.replace("/", "-")
+    safe = file_safe_job_name(job)
     notes = sorted(hdir.glob(f"{safe}-*.md"))
     if not notes:
         return None
@@ -1474,17 +4403,17 @@ def _newest_handoff_note(repo: Path, job: str) -> tuple[Path, dict[str, str]] | 
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
-    top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, jobs = load_board(main_top)
+    _, main_top, common = find_git_roots()
+    trunk, config, systems_doc, jobs = load_board(main_top)
     job = args.job
     if job not in jobs:
         die(f"no open job '{job}'")
     jcfg = jobs[job]
-    for dep_job in jcfg.get("after", []):
-        if dep_job in jobs:
-            die(f"R8: job '{job}' waits on '{dep_job}' to merge first")
+    unsat = unsatisfied_dependencies(main_top, jobs, str(jcfg.get("spec", "")), jcfg.get("after", []))
+    if unsat:
+        die(f"R8: job '{job}' waits on upstream work: {'; '.join(unsat)}")
 
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     target_repo = wt if wt.is_dir() else main_top
     found = _newest_handoff_note(target_repo, job)
     if not found:
@@ -1497,8 +4426,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
     if meta.get("Code-Hunk-Hash") and meta["Code-Hunk-Hash"] != current_hash:
         die(f"job '{job}' code changed since handoff note ({meta['Code-Hunk-Hash']} != {current_hash}); hand off again")
 
-    # Verify touched system parts have passing input hashes (or run check on scratch merge)
-    gate_dir = common / "cjig" / "worktrees" / f"_gate-{job}"
+    gate_dir = gate_worktree_path(main_top, config, job)
     if gate_dir.exists():
         run_git(main_top, "worktree", "remove", "--force", str(gate_dir))
     branch = jcfg.get("branch", job)
@@ -1558,16 +4486,16 @@ def cmd_merge(args: argparse.Namespace) -> int:
     if jcfg.get("state") != "gated":
         die(f"job '{job}' is '{jcfg.get('state')}', not 'gated' (run: cjig gate {job})")
 
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     branch = jcfg.get("branch", job)
     tip_repo = wt if wt.is_dir() else main_top
     tip_hash = compute_code_hunk_hash(tip_repo, trunk, systems_doc) if wt.is_dir() else jcfg.get("gated_hunk_hash")
     if jcfg.get("gated_hunk_hash") and tip_hash != jcfg.get("gated_hunk_hash"):
         die(f"job '{job}' code changed since gate ({jcfg['gated_hunk_hash']} != {tip_hash}); re-run cjig gate {job}")
 
+    retarget_roadmap_touches_on_rename(main_top, trunk, branch)
     run_git(main_top, "merge", "--no-commit", "--no-ff", branch, check=True)
 
-    # Remove job from jobs.json, number pending records, remove completed spec
     jobs_disk = main_top / ".cjig" / "jobs.json"
     cur_jobs = json.loads(jobs_disk.read_text(encoding="utf-8"))
     cur_jobs.pop(job, None)
@@ -1580,6 +4508,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     spec_rel = jcfg.get("spec", "")
     found_note = _newest_handoff_note(main_top, job)
     if spec_rel and (main_top / spec_rel).is_file():
+        if found_note is not None:
+            _preserve_spec_meta_on_handoff(main_top / spec_rel, found_note[0])
         if not found_note or found_note[1].get("Partial") != "yes":
             (main_top / spec_rel).unlink()
 
@@ -1596,10 +4526,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
     if wt.is_dir():
         st = run_git(wt, "status", "--porcelain")
-        if not st.stdout.strip():
-            run_git(main_top, "worktree", "remove", str(wt), check=False)
+        if st.stdout.strip():
+            print(
+                f"cjig: warning: worktree '{wt}' has uncommitted changes; kept worktree and branch '{branch}' intact."
+            )
+        else:
+            ig = run_git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
+            ignored_items = [ln.strip() for ln in ig.stdout.splitlines() if ln.strip()]
+            run_git(main_top, "worktree", "remove", "--force", str(wt), check=False)
             run_git(main_top, "branch", "-d", branch, check=False)
-    print(f"cjig: merged '{job}' into '{trunk}' and cleaned up worktree/branch.")
+            if ignored_items:
+                preview = ", ".join(ignored_items[:5]) + ("..." if len(ignored_items) > 5 else "")
+                print(f"cjig: removed {len(ignored_items)} gitignored path(s) alongside worktree ({preview})")
+    print(f"cjig: merged '{job}' into '{trunk}'.")
     return 0
 
 
@@ -1609,59 +4548,111 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"Board: {config.get('name', main_top.name)} | trunk={trunk} | risk={config.get('risk', 'R0')}")
     if not jobs:
         print("  No open jobs.")
-        return 0
-    for jname, jcfg in jobs.items():
-        recs = _latest_review_for_job(common, jname)
-        strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-        print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes}")
+    else:
+        for jname, jcfg in jobs.items():
+            recs = _latest_review_for_job(common, jname)
+            strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
+            wt = job_worktree_path(main_top, common, jname, jobs, config)
+            print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes} | wt={wt}")
+
+    inbound, stg_errs = collect_inbound_staged(main_top)
+    triage = load_triage(common)
+    if inbound or stg_errs:
+        fb_count = sum(1 for it in inbound if it["kind"] == "feedback")
+        concluded_count = sum(
+            1 for it in inbound if triage.get(it["name"], {}).get("call") == "concluded"
+        )
+        fb_note = f" ({fb_count} feedback, {concluded_count} concluded)" if fb_count else ""
+        print(f"  Staged: {len(inbound)} file(s){fb_note}")
+        for err in stg_errs:
+            print(f"  ! invalid staged file: {err}")
     return 0
 
 
 def cmd_next(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, jobs = load_board(main_top)
+    trunk, config, systems_doc, jobs = load_board(main_top)
+
+    if not args.job and top.resolve() == main_top.resolve():
+        inbound, _ = collect_inbound_staged(main_top)
+        triage = load_triage(common)
+        fb_untriaged = [
+            it for it in inbound
+            if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") != "concluded"
+        ]
+        fb_concluded = [
+            it for it in inbound
+            if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") == "concluded"
+        ]
+        if fb_untriaged:
+            print(
+                f"feedback triage: {len(fb_untriaged)} untriaged report(s) waiting -> "
+                f"activate cjig-fix (`cjig staging`)"
+            )
+        for cit in fb_concluded:
+            about = triage.get(cit["name"], {}).get("about", "")
+            print(
+                f"owner decision on '{cit['name']}': concluded ({about}) -> "
+                f"`cjig staging drop {cit['name']}` or keep waiting"
+            )
+
     targets = [args.job] if args.job else list(jobs.keys())
-    if not targets:
-        print("No open jobs. Draft a spec in .cjig/specs/<task>.md and run 'cjig open'.")
+    if targets:
+        for jname in targets:
+            if jname not in jobs:
+                die(f"no open job '{jname}'")
+            jcfg = jobs[jname]
+            if jcfg.get("state") == "gated":
+                print(f"{jname}: next = merge (owner's word: cjig merge {jname})")
+                continue
+            wt = job_worktree_path(main_top, common, jname, jobs, config)
+            repo = wt if wt.is_dir() else top
+            hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
+            recs = _latest_review_for_job(common, jname)
+            strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
+            matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
+            note = _newest_handoff_note(repo, jname)
+            if strikes >= 3:
+                print(f"{jname}: next = investigate (3 code strikes -> run /cjig-investigator, new session)")
+            elif not matching:
+                step = "review-change" if recs else "review-work"
+                print(f"{jname}: next = {step} (fresh reviewer session; hunk={hunk_hash})")
+            elif int(matching[-1].get("blocking", 0)) > 0:
+                print(f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> worker session)")
+            elif int(matching[-1].get("evidence", 0)) > 0 and not matching[-1].get("evidence_cleared"):
+                print(f"{jname}: next = supply evidence or owner ruling (cjig ruled {jname} '<words>'; 0 strikes)")
+            elif not note or note[1].get("Code-Hunk-Hash") != hunk_hash:
+                print(f"{jname}: next = handoff (cjig handoff --spec {jcfg.get('spec')})")
+            else:
+                print(f"{jname}: next = gate (hubnode: cjig gate {jname})")
         return 0
-    for jname in targets:
-        if jname not in jobs:
-            die(f"no open job '{jname}'")
-        jcfg = jobs[jname]
-        if jcfg.get("state") == "gated":
-            print(f"{jname}: next = merge (owner's word: cjig merge {jname})")
-            continue
-        wt = common / "cjig" / "worktrees" / jname
-        repo = wt if wt.is_dir() else top
-        hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
-        recs = _latest_review_for_job(common, jname)
-        strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-        matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
-        note = _newest_handoff_note(repo, jname)
-        if strikes >= 3:
-            print(f"{jname}: next = investigate (3 code strikes -> run /cjig-investigator, new session)")
-        elif not matching:
-            step = "review-change" if recs else "review-work"
-            print(f"{jname}: next = {step} (fresh reviewer session; hunk={hunk_hash})")
-        elif int(matching[-1].get("blocking", 0)) > 0:
-            print(f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> worker session)")
-        elif int(matching[-1].get("evidence", 0)) > 0 and not matching[-1].get("evidence_cleared"):
-            print(f"{jname}: next = supply evidence or owner ruling (cjig ruled {jname} '<words>'; 0 strikes)")
-        elif not note or note[1].get("Code-Hunk-Hash") != hunk_hash:
-            print(f"{jname}: next = handoff (cjig handoff --spec {jcfg.get('spec')})")
-        else:
-            print(f"{jname}: next = gate (hubnode: cjig gate {jname})")
+
+    rm_hints = roadmap_next_steps(main_top, jobs)
+    inbound_all, _ = collect_inbound_staged(main_top)
+    non_fb_staged = [
+        it for it in inbound_all
+        if it["kind"] != "feedback" and not is_staged_held_in_roadmap(main_top, it["name"])
+    ]
+    if rm_hints:
+        for h in rm_hints:
+            print(h)
+        return 0
+    if non_fb_staged:
+        print(f"staged next: cjig staging resolve {non_fb_staged[0]['name']} ({len(non_fb_staged)} loose staged file(s))")
+        return 0
+    if not inbound_all:
+        print("No open jobs. Draft a spec in .cjig/specs/<task>.md and run 'cjig open'.")
     return 0
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
     _, main_top, common = find_git_roots()
-    trunk, _, _, jobs = load_board(main_top)
+    trunk, config, _, jobs = load_board(main_top)
     job = args.job
     if job not in jobs:
         die(f"no open job '{job}'")
     jcfg = jobs[job]
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     if args.role == "review":
         print(
             f"Fresh-context adversarial review for job '{job}' in worktree {wt}.\n"
@@ -1683,6 +4674,76 @@ def cmd_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dispatch_repos(args: argparse.Namespace) -> int:
+    rargs = list(args.repos_args)
+    known = {"list", "add", "rename", "remove", "alias", "which"}
+    if not rargs:
+        args.repos_cmd = "list"
+        args.arg1 = None
+        args.arg2 = None
+    elif rargs[0] in known:
+        args.repos_cmd = rargs[0]
+        args.arg1 = rargs[1] if len(rargs) > 1 else None
+        args.arg2 = rargs[2] if len(rargs) > 2 else None
+    else:
+        die(f"unknown repos subcommand '{rargs[0]}'")
+    return cmd_repos(args)
+
+
+def _dispatch_staging(args: argparse.Namespace) -> int:
+    sargs = list(args.staging_args)
+    known = {"list", "check", "resolve", "drop", "conclude"}
+    if args.conclude:
+        args.staging_cmd = "conclude"
+        args.files = sargs
+    elif not sargs:
+        args.staging_cmd = "list"
+        args.files = []
+    elif sargs[0] in known:
+        args.staging_cmd = sargs[0]
+        args.files = sargs[1:]
+    else:
+        die(f"unknown staging subcommand '{sargs[0]}'")
+    return cmd_staging(
+        args,
+        on_spec_resolved=rewrite_held_staged_to_spec,
+        is_staged_held=is_staged_held_in_roadmap,
+    )
+
+
+def _dispatch_roadmap(args: argparse.Namespace) -> int:
+    rmargs = list(args.roadmap_args)
+    args.roadmap_cmd = None
+    args.holder = None
+    args.entries = []
+    args.scope = None
+    args.target_phase = None
+    if rmargs:
+        cmd0 = rmargs[0]
+        if cmd0 == "show":
+            args.roadmap_cmd = "show"
+        elif cmd0 == "hold":
+            if len(rmargs) < 3:
+                die("usage: cjig roadmap hold <holder> <entry>...")
+            args.roadmap_cmd = "hold"
+            args.holder = rmargs[1]
+            args.entries = rmargs[2:]
+        elif cmd0 == "unhold":
+            if len(rmargs) < 2:
+                die("usage: cjig roadmap unhold <entry>...")
+            args.roadmap_cmd = "unhold"
+            args.entries = rmargs[1:]
+        elif cmd0 == "place":
+            if len(rmargs) != 3:
+                die("usage: cjig roadmap place <scope> <phase>")
+            args.roadmap_cmd = "place"
+            args.scope = rmargs[1]
+            args.target_phase = rmargs[2]
+        else:
+            die(f"unknown roadmap subcommand '{cmd0}'")
+    return cmd_roadmap(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cjig", description="carbon-jig: lightweight deterministic repo & multi-agent harness")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1697,7 +4758,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("install-hooks", help="install git hooks and enable checkout")
     sp.set_defaults(func=cmd_install_hooks)
 
-    sp = sub.add_parser("rules", help="run pre-commit rules (R1-R7, D1-D4, F1)")
+    sp = sub.add_parser("rules", help="run pre-commit rules (R1-R8, D1-D4, F1, roadmap)")
     sp.set_defaults(func=cmd_rules)
 
     sp = sub.add_parser("lint", help="run mechanical code & test checks (C1-C2, T1-T3)")
@@ -1714,6 +4775,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("files", nargs="+")
     sp.set_defaults(func=cmd_reading_list)
 
+    sp = sub.add_parser("repos", help="manage shared ~/.config/jig/repos.json registry")
+    sp.add_argument("repos_args", nargs="*")
+    sp.add_argument("--remove", dest="remove_alias", action="store_true")
+    sp.set_defaults(func=_dispatch_repos)
+
+    sp = sub.add_parser("staging", help="inspect, validate, resolve, forward, or drop staged files")
+    sp.add_argument("staging_args", nargs="*")
+    sp.add_argument("--conclude", metavar="FILE")
+    sp.add_argument("--about", default="")
+    sp.add_argument("--reason", default="")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=_dispatch_staging)
+
+    sp = sub.add_parser("feedback", help="file investigated tool feedback to carbon-jig or ~/.config/jig/feedback")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--source", required=True)
+    sp.add_argument("--body-file", required=True)
+    sp.add_argument("--target", default="carbon-jig")
+    sp.add_argument("--from", dest="from_repo", default="")
+    sp.set_defaults(func=cmd_feedback)
+
+    sp = sub.add_parser("roadmap", help="query, chart, hold, place, or edit .cjig/roadmap.json")
+    sp.add_argument("roadmap_args", nargs="*")
+    sp.add_argument("--json", dest="json_out", action="store_true")
+    sp.add_argument("--id", dest="item_id")
+    sp.add_argument("--phase")
+    sp.add_argument("--type", dest="rtype")
+    sp.add_argument("--state")
+    sp.add_argument("--label")
+    sp.add_argument("--draft", action="store_true")
+    sp.add_argument("--edit", action="store_true")
+    sp.add_argument("--file")
+    sp.add_argument("--width", type=int, default=100)
+    sp.add_argument("--after", nargs="*", default=[])
+    sp.add_argument("--text", default="")
+    sp.add_argument("--create-scope", action="store_true")
+    sp.set_defaults(func=_dispatch_roadmap)
+
     sp = sub.add_parser("open", help="open a parallel job in its own worktree")
     sp.add_argument("name")
     sp.add_argument("--spec", required=True)
@@ -1721,6 +4820,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--shares", nargs="*", default=[])
     sp.add_argument("--after", nargs="*", default=[])
     sp.add_argument("--reserve", nargs="*", default=[])
+    sp.add_argument("--worktree")
     sp.set_defaults(func=cmd_open)
 
     sp = sub.add_parser("share", help="add shared paths to an open job")
@@ -1775,7 +4875,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("status", help="show open jobs and board state")
     sp.set_defaults(func=cmd_status)
 
-    sp = sub.add_parser("next", help="show next step for open job(s)")
+    sp = sub.add_parser("next", help="show next step for open job(s) and roadmap")
     sp.add_argument("job", nargs="?")
     sp.set_defaults(func=cmd_next)
 

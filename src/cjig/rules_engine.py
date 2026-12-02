@@ -1,6 +1,7 @@
 """Pre-commit, commit-msg, doc, decision, and family contract rules (R1-R8, D1-D4, F1)."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from .core import (
     matches_any,
     run_git,
 )
+from .roadmap import check_roadmap_commit_rules
 
 COMMON_ALWAYS = [
     ".cjig/decisions/**",
@@ -255,7 +257,6 @@ def check_commit_rules(top: Path, main_top: Path) -> list[str]:
     # F1: Pararepo contract_paths protection
     para_cfg = top / ".cjig" / "para.json"
     if para_cfg.exists() and matched_job is not None:
-        import json
         try:
             para = json.loads(para_cfg.read_text(encoding="utf-8"))
             cpaths = para.get("contract_paths", [])
@@ -270,5 +271,17 @@ def check_commit_rules(top: Path, main_top: Path) -> list[str]:
                     )
         except Exception:
             pass
+
+    errors.extend(
+        check_roadmap_commit_rules(
+            top,
+            main_top,
+            trunk,
+            in_main_checkout,
+            merging,
+            changes,
+            staged_file_text,
+        )
+    )
 
     return errors

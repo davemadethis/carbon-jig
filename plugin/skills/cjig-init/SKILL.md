@@ -12,7 +12,9 @@ Read `~/.gemini/config/plugins/carbon-jig/templates/cjig/rules/rules-systems.md`
 1. **New or small repository (`init`):**
    - Ensure `git init` has been run on the target directory.
    - Run `python3 ~/.gemini/config/plugins/carbon-jig/templates/cjig/cjig.py init --archetype <software|web|desktop|firmware> --risk <R0|R1|R2>`.
-   - Fill `AGENTS.md` (`≤40` lines: one-sentence project summary, build/test/lint/run commands), wire `.cjig/scripts/check.sh` and `format.sh`, map initial systems in `.cjig/systems.json` (marking pure cores `"pure": true`), create initial `docs/<system>.md` pages from `.cjig/templates/page.md`, verify `python3 .cjig/cjig.py check` and `survey`, and commit on trunk.
+   - Fill `AGENTS.md` (`≤40` lines: one-sentence project summary, build/test/lint/run commands), wire `.cjig/scripts/check.sh` and `format.sh`, map initial systems in `.cjig/systems.json` (marking pure cores `"pure": true`), and create initial `docs/<system>.md` pages from `.cjig/templates/page.md`.
+   - In TypeScript/JS repositories, include `".cjig"` in `tsconfig*.json` `"exclude"` (and test/linter ignore globs) so trunk checks never traverse open `.cjig/worktrees/<job>` checkouts (`cjig survey` verifies this).
+   - Verify `python3 .cjig/cjig.py survey` and `python3 .cjig/cjig.py check` exit `0`, and commit on trunk.
 
 2. **Existing repository with history (`adopt`):**
    - Run `init --no-hooks` in a dry inspect or inspect existing manifests/tests/docs first.

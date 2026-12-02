@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src" / "cjig"
-MODULES = ["core.py", "rules_engine.py", "code_test_lint.py", "workflow.py"]
+MODULES = ["core.py", "repos_staging.py", "roadmap.py", "rules_engine.py", "code_test_lint.py", "workflow.py"]
 TARGETS = [
     ROOT / "plugin" / "templates" / "cjig" / "cjig.py",
     ROOT / ".cjig" / "cjig.py",

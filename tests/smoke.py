@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test suite for carbon-jig (engine, rules, lint, workflow, KSF, and Antigravity hooks).
+"""End-to-end smoke test suite for carbon-jig (engine, rules, lint, workflow, repos, staging, roadmap, KSF, and hooks).
 
 Creates isolated temporary git repositories so zero user config is touched.
 """
@@ -20,7 +20,12 @@ HOOKS_DIR = REPO_ROOT / "plugin" / "hooks"
 ELF_KSF_BIN = TEMPLATE_DIR / "cjig" / "scripts" / "elf_ksf_check.py"
 
 
-def run_cmd(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cwd: Path,
+    *args: str,
+    env_extra: dict[str, str] | None = None,
+    stdin_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["CARBON_JIG_TEMPLATE_DIR"] = str(TEMPLATE_DIR)
     env["GIT_AUTHOR_NAME"] = "Test Owner"
@@ -33,6 +38,7 @@ def run_cmd(cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> s
         list(args),
         cwd=str(cwd),
         env=env,
+        input=stdin_text,
         capture_output=True,
         text=True,
         check=False,
@@ -45,9 +51,11 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.tmp_root = Path(self._tmp.name)
         self.xdg_state = self.tmp_root / "state"
         self.xdg_cfg = self.tmp_root / "cfg"
+        self.jig_cfg_file = self.tmp_root / "jig-cfg" / "repos.json"
         self.env = {
             "XDG_STATE_HOME": str(self.xdg_state),
             "XDG_CONFIG_HOME": str(self.xdg_cfg),
+            "JIG_CONFIG": str(self.jig_cfg_file),
         }
 
     def tearDown(self) -> None:
@@ -60,7 +68,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         r = run_cmd(repo, sys.executable, str(CJIG_BIN), "init", "--archetype", "software", env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
-        # Create a pure core system ("calc") and shell system ("cli")
         (repo / "src" / "calc").mkdir(parents=True)
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42\n\ndef add(a: int, b: int) -> int:\n    return a + b\n",
@@ -112,7 +119,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         repo = self._init_sample_repo("lint-repo")
         self.assertEqual(run_cmd(repo, sys.executable, str(CJIG_BIN), "lint", env_extra=self.env).returncode, 0)
 
-        # 1. Violate C1 ("pure": true) by importing socket
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "import socket\nSCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
@@ -121,7 +127,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(res_c1.returncode, 2)
         self.assertIn("C1 (pure:calc): imports 'socket'", res_c1.stderr)
 
-        # Restore pure code, then test T1 (vacuous assertion-free test) and T3 (duplicated magic stamp 42)
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
@@ -138,7 +143,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
     def test_r7_workaround_and_r0_inline_disable(self) -> None:
         repo = self._init_sample_repo("r7-repo")
 
-        # Inline `# noqa: F401` at R0 needs NO workaround file
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42  # noqa: E501\ndef add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
@@ -147,7 +151,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         c_noqa = run_cmd(repo, "git", "commit", "-m", "inline noqa allowed at R0")
         self.assertEqual(c_noqa.returncode, 0, c_noqa.stderr)
 
-        # WORKAROUND: comment WITHOUT ledger file is refused by R7
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "# WORKAROUND: upstream parser off-by-one\nSCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\n",
             encoding="utf-8",
@@ -157,7 +160,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertNotEqual(c_bad.returncode, 0)
         self.assertIn("R7:", c_bad.stderr)
 
-        # Adding matching .cjig/workarounds/?-parser.md succeeds
         (repo / ".cjig" / "workarounds" / "?-parser.md").write_text(
             "# ?. Upstream parser off-by-one\n\n- **Date:** 2026-12-01\n- **Status:** in force\n"
             "- **Where:** src/calc/math_logic.py\n\n## Context\nx\n## Patch\ny\n## Consequences\nz\n## Alternative rejected\nw `[seen]`\n",
@@ -174,13 +176,13 @@ class CarbonJigSmokeTests(unittest.TestCase):
         sys_doc["systems"]["calc"]["code"].append("src/other.py")
         (repo / ".cjig" / "systems.json").write_text(json.dumps(sys_doc, indent=2) + "\n", encoding="utf-8")
         (repo / ".cjig" / "specs" / "sub-op.md").write_text(
-            "# sub-op: add subtract\n\n## Intent\nAdd sub.\n\n## Done when\n- [ ] sub works\n\n## Touches\n- `src/calc/math_logic.py`\n",
+            "# sub-op: add subtract\n\nScope: No phase\nSource: owner / 2026-12-02 (staged as sub-op.md)\n\n"
+            "## Intent\nAdd sub.\n\n## Done when\n- [ ] sub works\n\n## Touches\n- `src/calc/math_logic.py`\n",
             encoding="utf-8",
         )
         run_cmd(repo, "git", "add", "-A")
         self.assertEqual(run_cmd(repo, "git", "commit", "-m", "add spec").returncode, 0)
 
-        # Open job owning ONLY src/calc/math_logic.py and tests/test_calc.py + reserving mig=1
         op = run_cmd(
             repo, sys.executable, str(CJIG_BIN), "open", "sub-op",
             "--spec", ".cjig/specs/sub-op.md",
@@ -192,9 +194,11 @@ class CarbonJigSmokeTests(unittest.TestCase):
         run_cmd(repo, "git", "add", ".cjig/jobs.json")
         self.assertEqual(run_cmd(repo, "git", "commit", "-m", "open sub-op").returncode, 0)
 
-        common = Path(run_cmd(repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
-        wt = common / "cjig" / "worktrees" / "sub-op"
+        # Worktree lives outside .git/ at .cjig/worktrees/sub-op and trunk git status stays clean!
+        wt = (repo / ".cjig" / "worktrees" / "sub-op").resolve()
         self.assertTrue(wt.is_dir())
+        self.assertNotIn(".git", wt.parts)
+        self.assertEqual(run_cmd(repo, "git", "status", "--porcelain").stdout.strip(), "")
 
         # R3 refusal: editing src/other.py (not in owns/shares) is blocked by trunk hook!
         (wt / "src" / "other.py").write_text("def untouched() -> int:\n    return 2\n", encoding="utf-8")
@@ -215,7 +219,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         run_cmd(wt, "git", "reset", "HEAD", "migrations/002.sql")
         (wt / "migrations" / "002.sql").unlink()
 
-        # Valid edit in owned files + mig=1
         (wt / "migrations" / "001.sql").write_text("-- mig 1\nCREATE TABLE t(x INT);\n", encoding="utf-8")
         (wt / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\ndef sub(a: int, b: int) -> int:\n    return a - b\n",
@@ -232,14 +235,12 @@ class CarbonJigSmokeTests(unittest.TestCase):
         run_cmd(wt, "git", "add", "-A")
         self.assertEqual(run_cmd(wt, "git", "commit", "-m", "implement sub").returncode, 0)
 
-        # Proportional check passes and caches system input hash
         chk1 = run_cmd(wt, sys.executable, str(CJIG_BIN), "check", env_extra=self.env)
         self.assertEqual(chk1.returncode, 0, chk1.stderr)
         chk2 = run_cmd(wt, sys.executable, str(CJIG_BIN), "check", env_extra=self.env)
         self.assertEqual(chk2.returncode, 0)
         self.assertIn("reused cached pass", chk2.stdout)
 
-        # Review with --evidence 1 blocks handoff WITHOUT adding a strike!
         rev = run_cmd(
             wt, sys.executable, str(CJIG_BIN), "reviewed",
             "--blocking", "0", "--evidence", "1", "--ran", "gemini-pro",
@@ -252,21 +253,17 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertNotEqual(ho_blocked.returncode, 0)
         self.assertIn("open evidence gap", ho_blocked.stderr)
 
-        # Owner ruling clears evidence with ZERO re-review!
         ruled = run_cmd(wt, sys.executable, str(CJIG_BIN), "ruled", "sub-op", "owner verified output", env_extra=self.env)
         self.assertEqual(ruled.returncode, 0, ruled.stderr)
 
-        # Editing docs/calc.md AFTER review preserves Code-Hunk-Hash!
         (wt / "docs" / "calc.md").write_text(
             "# Calc\n\nPure arithmetic logic.\n\n## Adder and Subtractor\n\nSums and subtracts integers.\n\n## Invariants\n\n- Addition commutes — arithmetic law; held by `test_ops`.\n",
             encoding="utf-8",
         )
-        # Handoff refuses uncommitted doc edit first (handoff commit purity!)
         ho_dirty = run_cmd(wt, sys.executable, str(CJIG_BIN), "handoff", env_extra=self.env)
         self.assertNotEqual(ho_dirty.returncode, 0)
         self.assertIn("commit work before handoff", ho_dirty.stderr)
 
-        # Hubnode grants shared access to docs/calc.md via `cjig share`
         sh = run_cmd(repo, sys.executable, str(CJIG_BIN), "share", "sub-op", "docs/calc.md", env_extra=self.env)
         self.assertEqual(sh.returncode, 0, sh.stderr)
         run_cmd(repo, "git", "add", ".cjig/jobs.json")
@@ -276,13 +273,11 @@ class CarbonJigSmokeTests(unittest.TestCase):
         c_doc = run_cmd(wt, "git", "commit", "-m", "update calc page")
         self.assertEqual(c_doc.returncode, 0, c_doc.stderr)
 
-        # Now handoff succeeds WITHOUT needing a second review because Code-Hunk-Hash is unchanged!
         ho_ok = run_cmd(wt, sys.executable, str(CJIG_BIN), "handoff", env_extra=self.env)
         self.assertEqual(ho_ok.returncode, 0, ho_ok.stderr)
         run_cmd(wt, "git", "add", ".cjig/handoffs")
         self.assertEqual(run_cmd(wt, "git", "commit", "-m", "handoff sub-op").returncode, 0)
 
-        # Gate and merge on trunk succeed cleanly!
         gt = run_cmd(repo, sys.executable, str(CJIG_BIN), "gate", "sub-op", env_extra=self.env)
         self.assertEqual(gt.returncode, 0, gt.stderr)
         run_cmd(repo, "git", "add", ".cjig/jobs.json")
@@ -291,7 +286,406 @@ class CarbonJigSmokeTests(unittest.TestCase):
         mg = run_cmd(repo, sys.executable, str(CJIG_BIN), "merge", "sub-op", env_extra=self.env)
         self.assertEqual(mg.returncode, 0, mg.stderr)
         self.assertFalse((repo / ".cjig" / "specs" / "sub-op.md").exists())
-        self.assertEqual(json.loads((repo / ".cjig" / "jobs.json").read_text(encoding="utf-8")), {})
+        self.assertFalse(wt.exists())
+        notes = list((repo / ".cjig" / "handoffs").glob("sub-op-*.md"))
+        self.assertEqual(len(notes), 1)
+        note_txt = notes[0].read_text(encoding="utf-8")
+        self.assertIn("- **Scope:** No phase", note_txt)
+        self.assertIn("(staged as sub-op.md)", note_txt)
+
+    def test_worktree_guards_globber_and_dirty_merge(self) -> None:
+        repo = self._init_sample_repo("wt-guards-repo")
+        for s in ("a.md", "b.md"):
+            (repo / ".cjig" / "specs" / s).write_text(f"# {s[:-3]}\n\n## Intent\nx\n\n## Done when\n- [ ] ok\n", encoding="utf-8")
+        # tsconfig.json lacking .cjig in exclude is flagged by survey!
+        (repo / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}, "exclude": ["node_modules"]}\n', encoding="utf-8")
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "specs and tsconfig").returncode, 0)
+
+        surv_warn = run_cmd(repo, sys.executable, str(CJIG_BIN), "survey", env_extra=self.env)
+        self.assertIn("lacks '.cjig' in \"exclude\"", surv_warn.stdout)
+
+        (repo / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}, "exclude": ["node_modules", ".cjig"]}\n', encoding="utf-8")
+        run_cmd(repo, "git", "add", "tsconfig.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "exclude .cjig").returncode, 0)
+        surv_ok = run_cmd(repo, sys.executable, str(CJIG_BIN), "survey", env_extra=self.env)
+        self.assertIn("Survey clean.", surv_ok.stdout)
+
+        # Reserved _gate- / gate- prefix refused
+        bad_gate = run_cmd(repo, sys.executable, str(CJIG_BIN), "open", "_gate-foo", "--spec", ".cjig/specs/a.md", env_extra=self.env)
+        self.assertEqual(bad_gate.returncode, 2)
+        self.assertIn("reserved for gate scratch", bad_gate.stderr)
+
+        # Stem collision: feat/x collides with feat-x
+        op1 = run_cmd(repo, sys.executable, str(CJIG_BIN), "open", "feat/x", "--spec", ".cjig/specs/a.md", env_extra=self.env)
+        self.assertEqual(op1.returncode, 0, op1.stderr)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        run_cmd(repo, "git", "commit", "-m", "open feat/x")
+
+        op_collide = run_cmd(repo, sys.executable, str(CJIG_BIN), "open", "feat-x", "--spec", ".cjig/specs/b.md", env_extra=self.env)
+        self.assertEqual(op_collide.returncode, 2)
+        self.assertIn("collides with already-open job 'feat/x'", op_collide.stderr)
+
+        # SessionStart hook detects relocated worktree outside .git/
+        wt = (repo / ".cjig" / "worktrees" / "feat-x").resolve()
+        ss = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(wt), "workspacePaths": [str(repo)]}),
+            env={**os.environ, **self.env},
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("subnode session in worktree 'feat-x'", ss.stdout)
+
+        # Handoff paperwork-only job, gate, then dirty the worktree before merge -> merge keeps dirty worktree intact!
+        ho = run_cmd(wt, sys.executable, str(CJIG_BIN), "handoff", env_extra=self.env)
+        self.assertEqual(ho.returncode, 0, ho.stderr)
+        run_cmd(wt, "git", "add", ".cjig/handoffs")
+        self.assertEqual(run_cmd(wt, "git", "commit", "-m", "handoff feat/x").returncode, 0)
+
+        gt = run_cmd(repo, sys.executable, str(CJIG_BIN), "gate", "feat/x", env_extra=self.env)
+        self.assertEqual(gt.returncode, 0, gt.stderr)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        run_cmd(repo, "git", "commit", "-m", "gate feat/x")
+
+        (wt / "untracked-scratch.txt").write_text("keep me", encoding="utf-8")
+        mg_dirty = run_cmd(repo, sys.executable, str(CJIG_BIN), "merge", "feat/x", env_extra=self.env)
+        self.assertEqual(mg_dirty.returncode, 0, mg_dirty.stderr)
+        self.assertIn("uncommitted changes; kept worktree", mg_dirty.stdout)
+        self.assertTrue(wt.is_dir())
+
+    def test_repos_feedback_and_bidirectional_staging(self) -> None:
+        app = self._init_sample_repo("client-app")
+        cjig_mock = self._init_sample_repo("carbon-jig")
+        old_jig = self.tmp_root / "legacy-jig-repo"
+        (old_jig / ".jig" / "project" / "staging").mkdir(parents=True)
+        (old_jig / ".jig" / "process").mkdir(parents=True)
+        (old_jig / ".jig" / "process" / "config.json").write_text('{"name": "legacy-jig", "kind": "para"}\n', encoding="utf-8")
+
+        # Seed shared ~/.config/jig/repos.json with original jig fields (aliases, designer, version)
+        self.jig_cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        self.jig_cfg_file.write_text(json.dumps({
+            "north-star": {"path": str(old_jig), "aliases": ["ns"], "designer": "figma-mcp", "version": 3}
+        }, indent=2) + "\n", encoding="utf-8")
+
+        # Unregistered carbon-jig prints fallback notice; adding new repo preserves sibling jig fields!
+        r_list = run_cmd(app, sys.executable, str(CJIG_BIN), "repos", env_extra=self.env)
+        self.assertEqual(r_list.returncode, 0)
+        self.assertIn("tool reports wait in ~/.config/jig/feedback while the carbon-jig repo isn't registered", r_list.stdout)
+
+        r_add = run_cmd(app, sys.executable, str(CJIG_BIN), "repos", "add", "client-app", str(app), env_extra=self.env)
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+        saved = json.loads(self.jig_cfg_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["north-star"]["designer"], "figma-mcp")
+        self.assertEqual(saved["north-star"]["version"], 3)
+        self.assertNotIn("kind", saved["client-app"])
+
+        # Case-insensitive alias AND live .jig/process/config.json board-name ('legacy-jig') lookup work; near-miss NorthStar refused!
+        w_ok = run_cmd(app, sys.executable, str(CJIG_BIN), "repos", "which", "NS", env_extra=self.env)
+        self.assertEqual(w_ok.returncode, 0)
+        self.assertEqual(Path(w_ok.stdout.strip()), old_jig.resolve())
+        w_board = run_cmd(app, sys.executable, str(CJIG_BIN), "repos", "which", "legacy-jig", env_extra=self.env)
+        self.assertEqual(w_board.returncode, 0)
+        self.assertEqual(Path(w_board.stdout.strip()), old_jig.resolve())
+
+        w_near = run_cmd(app, sys.executable, str(CJIG_BIN), "repos", "which", "NorthStar", env_extra=self.env)
+        self.assertEqual(w_near.returncode, 2)
+        self.assertIn("near-miss repo name 'NorthStar': registered as 'north-star'", w_near.stderr)
+
+        # Standalone `cjig staging check` outside any git repo catches missing `from:` and unsafe destinations
+        bad_fb = self.tmp_root / "bad-fb.md"
+        bad_fb.write_text(
+            "---\nstaged: true\ntarget: carbon-jig\nkind: feedback\nchange: new\n"
+            "destination: a fix in carbon-jig\nsource: test\nstatus: staged\n---\n# Missing from\nbody\n",
+            encoding="utf-8",
+        )
+        chk_bad = run_cmd(self.tmp_root, sys.executable, str(CJIG_BIN), "staging", "check", str(bad_fb), env_extra=self.env)
+        self.assertEqual(chk_bad.returncode, 2)
+        self.assertIn("no from: a report names the repo it came from", chk_bad.stderr)
+
+        # Filing feedback while carbon-jig is unregistered parks in ~/.config/jig/feedback & leaves app clean!
+        fb1 = run_cmd(
+            app, sys.executable, str(CJIG_BIN), "feedback",
+            "--slug", "hook-edge", "--source", "client-app / 2026-12-02 / owner",
+            "--body-file", "-",
+            env_extra=self.env,
+            stdin_text="# Hook edge\n\n## Givens\n- `[seen]` reproduced\n",
+        )
+        self.assertEqual(fb1.returncode, 0, fb1.stderr)
+        fb1_path = Path(fb1.stdout.strip())
+        self.assertEqual(fb1_path.parent, self.jig_cfg_file.parent / "feedback")
+        self.assertEqual(run_cmd(app, "git", "status", "--porcelain").stdout.strip(), "")
+
+        # Collision-free filename (-2.md) on duplicate slug
+        fb2 = run_cmd(
+            app, sys.executable, str(CJIG_BIN), "feedback",
+            "--slug", "hook-edge", "--source", "client-app / 2026-12-02 / owner",
+            "--body-file", "-",
+            env_extra=self.env,
+            stdin_text="# Second report\n",
+        )
+        self.assertEqual(fb2.returncode, 0, fb2.stderr)
+        self.assertTrue(fb2.stdout.strip().endswith("-2.md"))
+        Path(fb2.stdout.strip()).unlink()
+
+        # Register carbon-jig: SessionStart + `cjig next` surface waiting fallback feedback & point to cjig-fix!
+        run_cmd(app, sys.executable, str(CJIG_BIN), "repos", "add", "carbon-jig", str(cjig_mock), env_extra=self.env)
+        nxt_fb = run_cmd(cjig_mock, sys.executable, str(CJIG_BIN), "next", env_extra=self.env)
+        self.assertIn("cjig-fix", nxt_fb.stdout)
+
+        ss_cjig = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cjig_mock)}),
+            env={**os.environ, **self.env},
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("cjig-fix", ss_cjig.stdout)
+
+        # Conclude triage state surfaces owner decision in `cjig next`
+        conc = run_cmd(
+            cjig_mock, sys.executable, str(CJIG_BIN), "staging",
+            "--conclude", fb1_path.name, "--about", "missing OS version",
+            env_extra=self.env,
+        )
+        self.assertEqual(conc.returncode, 0, conc.stderr)
+        nxt_conc = run_cmd(cjig_mock, sys.executable, str(CJIG_BIN), "next", env_extra=self.env)
+        self.assertIn("concluded (missing OS version)", nxt_conc.stdout)
+
+        # Resolving feedback fails until a spec carries `Source: <source> (staged as <file>)`, then succeeds!
+        res_fail = run_cmd(cjig_mock, sys.executable, str(CJIG_BIN), "staging", "resolve", fb1_path.name, env_extra=self.env)
+        self.assertEqual(res_fail.returncode, 2)
+        self.assertIn("no spec in .cjig/specs/", res_fail.stderr)
+
+        (cjig_mock / ".cjig" / "specs" / "fix-hook-edge.md").write_text(
+            f"# fix-hook-edge: fix edge\n\nScope: No phase\n"
+            f"Source: client-app / 2026-12-02 / owner (staged as {fb1_path.name}): hook edge\n\n"
+            "## Intent\nFix.\n\n## Done when\n- [ ] fixed\n\n## Touches\n- `src/calc/math_logic.py`\n",
+            encoding="utf-8",
+        )
+        res_ok = run_cmd(cjig_mock, sys.executable, str(CJIG_BIN), "staging", "resolve", fb1_path.name, env_extra=self.env)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertFalse(fb1_path.exists())
+
+        # Bidirectional staging: forward outbound to original jig (.jig/project/staging/) & map inbound .jig/project/specs/
+        out_to_jig = app / ".cjig" / "staging" / "for-legacy.md"
+        out_to_jig.write_text(
+            "---\nstaged: true\ntarget: legacy-jig\nkind: spec\nchange: new\n"
+            "destination: .jig/project/specs/for-legacy.md\nsource: \"The owner, 2026-12-02: 'stage it'\"\nstatus: staged\n---\n"
+            "# for-legacy: spec\n\n## Intent\nx\n",
+            encoding="utf-8",
+        )
+        fwd = run_cmd(app, sys.executable, str(CJIG_BIN), "staging", "resolve", "for-legacy.md", env_extra=self.env)
+        self.assertEqual(fwd.returncode, 0, fwd.stderr)
+        self.assertTrue((old_jig / ".jig" / "project" / "staging" / "for-legacy.md").is_file())
+
+        in_from_jig = app / ".cjig" / "staging" / "from-jig.md"
+        in_from_jig.write_text(
+            "---\nstaged: true\ntarget: client-app\nkind: spec\nchange: new\n"
+            "destination: .jig/project/specs/from-jig.md\nsource: \"jig session / 2026-12-02; unreviewed\"\nstatus: staged\n---\n"
+            "# from-jig: imported spec\n\nScope: No phase\n\n## Intent\ny\n\n## Done when\n- [ ] ok\n",
+            encoding="utf-8",
+        )
+        land = run_cmd(app, sys.executable, str(CJIG_BIN), "staging", "resolve", "from-jig.md", env_extra=self.env)
+        self.assertEqual(land.returncode, 0, land.stderr)
+        self.assertTrue((app / ".cjig" / "specs" / "from-jig.md").is_file())
+        self.assertIn("(staged as from-jig.md)", (app / ".cjig" / "specs" / "from-jig.md").read_text(encoding="utf-8"))
+
+    def test_roadmap_hooks_refusals_and_doc_rename_retarget(self) -> None:
+        repo = self._init_sample_repo("rm-hooks-repo")
+
+        # 1. Duplicate JSON keys in roadmap.json refused by pre-commit hook
+        (repo / ".cjig" / "roadmap.json").write_text('{"phases": [], "phases": [], "no_phase": []}\n', encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_dup = run_cmd(repo, "git", "commit", "-m", "dup key")
+        self.assertNotEqual(c_dup.returncode, 0)
+        self.assertIn("duplicate JSON key 'phases'", c_dup.stderr)
+
+        # 2. Prototype after Production phase order refused
+        (repo / ".cjig" / "roadmap.json").write_text(json.dumps({
+            "phases": [
+                {"name": "v1.0", "scopes": []},
+                {"name": "Alpha", "scopes": []},
+            ],
+            "no_phase": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_order = run_cmd(repo, "git", "commit", "-m", "bad order")
+        self.assertNotEqual(c_order.returncode, 0)
+        self.assertIn("Prototype -> Pilot -> Production", c_order.stderr)
+
+        # 3. Dependency ring refused naming all cycle members
+        (repo / ".cjig" / "roadmap.json").write_text(json.dumps({
+            "phases": [{
+                "name": "Phase 1",
+                "scopes": [
+                    {"id": "s1", "after": ["Phase 1/s2"], "holds": []},
+                    {"id": "s2", "after": ["Phase 1/s1"], "holds": []},
+                ],
+            }],
+            "no_phase": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_ring = run_cmd(repo, "git", "commit", "-m", "cycle")
+        self.assertNotEqual(c_ring.returncode, 0)
+        self.assertIn("dependency cycle (ring)", c_ring.stderr)
+
+        # 4. STAGED_CITE refused on specs/docs citing transient .cjig/staging/<file>.md
+        run_cmd(repo, "git", "checkout", "--", ".cjig/roadmap.json")
+        (repo / ".cjig" / "specs" / "bad-cite.md").write_text(
+            "# bad-cite\n\nSee `.cjig/staging/temp.md`.\n", encoding="utf-8"
+        )
+        run_cmd(repo, "git", "add", ".cjig/specs/bad-cite.md")
+        c_cite = run_cmd(repo, "git", "commit", "-m", "staged cite")
+        self.assertNotEqual(c_cite.returncode, 0)
+        self.assertIn("STAGED_CITE", c_cite.stderr)
+        run_cmd(repo, "git", "reset", "HEAD", ".cjig/specs/bad-cite.md")
+        (repo / ".cjig" / "specs" / "bad-cite.md").unlink()
+
+        # 5. Valid scope touching docs/calc.md + dropped-scope protection + docs rename retargeting on merge
+        (repo / ".cjig" / "specs" / "ren-doc.md").write_text(
+            "# ren-doc: rename doc\n\nScope: Phase 1/core\n\n## Intent\nRename.\n\n## Done when\n- [ ] ok\n",
+            encoding="utf-8",
+        )
+        (repo / ".cjig" / "roadmap.json").write_text(json.dumps({
+            "phases": [{
+                "name": "Phase 1",
+                "scopes": [{"id": "core", "touches": ["docs/calc.md"], "holds": ["spec:ren-doc"]}],
+            }],
+            "no_phase": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "valid roadmap").returncode, 0)
+
+        # Dropping Phase 1/core while ren-doc.md still cites it is refused!
+        (repo / ".cjig" / "roadmap.json").write_text('{"phases": [{"name": "Phase 1", "scopes": []}], "no_phase": []}\n', encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_drop = run_cmd(repo, "git", "commit", "-m", "drop active scope")
+        self.assertNotEqual(c_drop.returncode, 0)
+        self.assertIn("dropped scope 'Phase 1/core'", c_drop.stderr)
+        run_cmd(repo, "git", "reset", "HEAD", ".cjig/roadmap.json")
+        run_cmd(repo, "git", "checkout", "--", ".cjig/roadmap.json")
+
+        # Rename docs/calc.md -> docs/arithmetic.md in a job and verify merge retargets roadmap touches!
+        op = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "ren-doc",
+            "--spec", ".cjig/specs/ren-doc.md",
+            "--owns", "docs/calc.md", ".cjig/systems.json",
+            env_extra=self.env,
+        )
+        self.assertEqual(op.returncode, 0, op.stderr)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        run_cmd(repo, "git", "commit", "-m", "open ren-doc")
+
+        wt = repo / ".cjig" / "worktrees" / "ren-doc"
+        run_cmd(wt, "git", "mv", "docs/calc.md", "docs/arithmetic.md")
+        run_cmd(wt, "git", "commit", "-m", "rename calc doc")
+        # Also update systems.json page on trunk before gate so check passes
+        sys_doc = json.loads((repo / ".cjig" / "systems.json").read_text(encoding="utf-8"))
+        sys_doc["systems"]["calc"]["page"] = "docs/arithmetic.md"
+        (repo / ".cjig" / "systems.json").write_text(json.dumps(sys_doc, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/systems.json")
+        run_cmd(repo, "git", "commit", "-m", "point calc system page at arithmetic.md")
+
+        run_cmd(wt, sys.executable, str(CJIG_BIN), "catch-up", env_extra=self.env)
+        self.assertEqual(run_cmd(wt, sys.executable, str(CJIG_BIN), "handoff", env_extra=self.env).returncode, 0)
+        run_cmd(wt, "git", "add", ".cjig/handoffs")
+        run_cmd(wt, "git", "commit", "-m", "handoff ren-doc")
+
+        self.assertEqual(run_cmd(repo, sys.executable, str(CJIG_BIN), "gate", "ren-doc", env_extra=self.env).returncode, 0)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        run_cmd(repo, "git", "commit", "-m", "gate ren-doc")
+        mg = run_cmd(repo, sys.executable, str(CJIG_BIN), "merge", "ren-doc", env_extra=self.env)
+        self.assertEqual(mg.returncode, 0, mg.stderr)
+
+        rm_after = json.loads((repo / ".cjig" / "roadmap.json").read_text(encoding="utf-8"))
+        self.assertEqual(rm_after["phases"][0]["scopes"][0]["touches"], ["docs/arithmetic.md"])
+
+    def test_roadmap_unphased_scope_dag_and_r8_unopened(self) -> None:
+        repo = self._init_sample_repo("dag-repo")
+        (repo / ".cjig" / "roadmap.json").write_text(json.dumps({
+            "products": [],
+            "phases": [{"name": "Phase 1", "scopes": []}],
+            "no_phase": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "seed Phase 1").returncode, 0)
+
+        # Stage parallel roots (core-a, board-b) feeding join (subsys-join)
+        stg_dir = repo / ".cjig" / "staging"
+        for fname, after_hdr in (
+            ("core-a.md", ""),
+            ("board-b.md", ""),
+            ("subsys-join.md", "after: [core-a.md, board-b.md]\n"),
+        ):
+            stem = fname[:-3]
+            (stg_dir / fname).write_text(
+                f"---\nstaged: true\ntarget: dag-repo\nkind: spec\nchange: new\n"
+                f"destination: .cjig/specs/{fname}\nsource: \"The owner, 2026-12-02: 'stage {stem}'\"\n"
+                f"{after_hdr}status: staged\n---\n"
+                f"# {stem}: spec\n\nScope: No phase\n\n## Intent\nBuild {stem}.\n\n## Done when\n- [ ] ok\n",
+                encoding="utf-8",
+            )
+
+        # Hold all 3 as an unphased scope No phase/tamble-sim (tracks staged files via git add -f!)
+        h_res = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "roadmap", "hold", "No phase/tamble-sim",
+            "staged:core-a.md", "staged:board-b.md", "staged:subsys-join.md",
+            "--text", "TAMBLE simulator scope",
+            env_extra=self.env,
+        )
+        self.assertEqual(h_res.returncode, 0, h_res.stderr)
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_held = run_cmd(repo, "git", "commit", "-m", "hold unphased tamble-sim scope")
+        self.assertEqual(c_held.returncode, 0, c_held.stderr)
+
+        # Resolving join before roots is refused!
+        r_premature = run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "resolve", "subsys-join.md", env_extra=self.env)
+        self.assertEqual(r_premature.returncode, 2)
+        self.assertIn("upstream staged file(s) still unresolved", r_premature.stderr)
+
+        # Resolve roots in parallel, then join -> roadmap rewrites staged:* to spec:* preserving DAG!
+        for fn in ("core-a.md", "board-b.md", "subsys-join.md"):
+            r_ok = run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "resolve", fn, env_extra=self.env)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "resolve tamble-sim specs").returncode, 0)
+
+        # Place unphased scope No phase/tamble-sim into Phase 1 atomically!
+        pl = run_cmd(repo, sys.executable, str(CJIG_BIN), "roadmap", "place", "tamble-sim", "Phase 1", env_extra=self.env)
+        self.assertEqual(pl.returncode, 0, pl.stderr)
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "place tamble-sim into Phase 1").returncode, 0)
+
+        self.assertIn("Scope: Phase 1/tamble-sim", (repo / ".cjig" / "specs" / "subsys-join.md").read_text(encoding="utf-8"))
+
+        # ASCII chart & --json --id show parallel roots + blocked join
+        chart = run_cmd(repo, sys.executable, str(CJIG_BIN), "roadmap", "show", env_extra=self.env)
+        self.assertEqual(chart.returncode, 0, chart.stderr)
+        self.assertIn("-->", chart.stdout)
+
+        jview = json.loads(
+            run_cmd(repo, sys.executable, str(CJIG_BIN), "roadmap", "--json", "--id", "Phase 1/tamble-sim", env_extra=self.env).stdout
+        )
+        by_ent = {h["entry"]: h for h in jview["holds"]}
+        self.assertFalse(by_ent["spec:core-a"]["blocked"])
+        self.assertFalse(by_ent["spec:board-b"]["blocked"])
+        self.assertTrue(by_ent["spec:subsys-join"]["blocked"])
+
+        # R8 blocks opening subsys-join even when core-a & board-b are UNOPENED (jobs.json is {})!
+        r8_open = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "subsys-join",
+            "--spec", ".cjig/specs/subsys-join.md",
+            env_extra=self.env,
+        )
+        self.assertEqual(r8_open.returncode, 2)
+        self.assertIn("R8:", r8_open.stderr)
+        self.assertIn("core-a", r8_open.stderr)
+
+        # `cjig next` offers unblocked root spec in Phase 1/tamble-sim
+        nxt = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", env_extra=self.env)
+        self.assertIn("Phase 1/tamble-sim", nxt.stdout)
+        self.assertIn("core-a", nxt.stdout)
 
     def test_elf_ksf_brace_accuracy(self) -> None:
         c_file = self.tmp_root / "nested.c"
@@ -314,7 +708,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
     def test_antigravity_hooks_opt_in_and_loop_guard(self) -> None:
         repo = self._init_sample_repo("hooks-repo")
 
-        # 1. PreToolUse denies `git commit --no-verify` in enabled repo
         pre_in = json.dumps({
             "cwd": str(repo),
             "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit --no-verify -m wip"}},
@@ -322,7 +715,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         pre_p = subprocess.run([sys.executable, str(HOOKS_DIR / "pre_tool_guard.py")], input=pre_in, capture_output=True, text=True)
         self.assertEqual(json.loads(pre_p.stdout)["decision"], "deny")
 
-        # 2. Stop hook allows when quick check passes, continues when broken, and ALWAYS allows if continuationActive=true
         stop_ok = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "stop_check.py")],
             input=json.dumps({"cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
@@ -330,7 +722,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(stop_ok.stdout)["decision"], "allow")
 
-        # Break C1 in working tree -> Stop hook asks agent to continue and fix!
         (repo / "src" / "calc" / "math_logic.py").write_text("import socket\n", encoding="utf-8")
         stop_fail = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "stop_check.py")],
@@ -341,7 +732,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(out_fail["decision"], "continue")
         self.assertIn("C1", out_fail["reason"])
 
-        # With continuationActive=True, Stop hook immediately returns allow (zero infinite loop!)
         stop_loop = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "stop_check.py")],
             input=json.dumps({"cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": True}),
@@ -349,7 +739,6 @@ class CarbonJigSmokeTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(stop_loop.stdout)["decision"], "allow")
 
-        # Removing .git/cjig/enabled disables script execution completely (untrusted clone protection!)
         common = Path(run_cmd(repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
         (common / "cjig" / "enabled").unlink()
         stop_untrusted = subprocess.run(

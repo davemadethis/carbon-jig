@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .code_test_lint import detect_t4_assertion_shrink, run_code_and_test_lint
+from .code_test_lint import check_worktree_globber_hazards, detect_t4_assertion_shrink, run_code_and_test_lint
 from .core import (
     CJIG_LAYOUT_VERSION,
     CjigError,
@@ -23,16 +23,38 @@ from .core import (
     compute_system_input_hash,
     current_branch,
     die,
+    ensure_worktrees_gitignore,
+    file_safe_job_name,
     find_git_roots,
     flatten_systems,
+    gate_worktree_path,
     git_show_text,
     head_sha,
     is_paperwork_or_doc_path,
+    job_worktree_path,
     load_board,
     matches_any,
     run_git,
     touched_systems_for_paths,
+    validate_job_name_for_open,
+    worktrees_root,
     write_json,
+)
+from .repos_staging import (
+    cmd_feedback,
+    cmd_repos,
+    cmd_staging,
+    collect_inbound_staged,
+    extract_spec_headers,
+    load_triage,
+)
+from .roadmap import (
+    cmd_roadmap,
+    is_staged_held_in_roadmap,
+    retarget_roadmap_touches_on_rename,
+    rewrite_held_staged_to_spec,
+    roadmap_next_steps,
+    unsatisfied_dependencies,
 )
 from .rules_engine import check_commit_rules
 
@@ -114,11 +136,10 @@ def cmd_hook(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    top, main_top, common = find_git_roots()
+    top, _, common = find_git_roots()
     cjig_dir = top / ".cjig"
     plugin_root = Path(os.environ.get("CARBON_JIG_TEMPLATE_DIR", "")).resolve() if os.environ.get("CARBON_JIG_TEMPLATE_DIR") else None
     if not plugin_root or not plugin_root.is_dir():
-        # Fallback to ~/.gemini/config/plugins/carbon-jig/templates
         cand = Path.home() / ".gemini" / "config" / "plugins" / "carbon-jig" / "templates"
         if cand.is_dir():
             plugin_root = cand
@@ -138,7 +159,6 @@ def cmd_init(args: argparse.Namespace) -> int:
         if agents_tpl.is_file() and not (top / "AGENTS.md").exists():
             shutil.copy2(agents_tpl, top / "AGENTS.md")
     else:
-        # Minimal self-copy when invoked directly from .cjig/cjig.py
         self_file = Path(__file__).resolve()
         if self_file.name == "cjig.py" and self_file != (cjig_dir / "cjig.py").resolve():
             shutil.copy2(self_file, cjig_dir / "cjig.py")
@@ -165,10 +185,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         write_json(jobs_path, {})
     rm_path = cjig_dir / "roadmap.json"
     if not rm_path.exists():
-        write_json(rm_path, {"phases": [], "no_phase": []})
-    for sub in ("specs", "staging", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
+        write_json(rm_path, {"products": [], "phases": [], "no_phase": []})
+    for sub in ("specs", "staging", "worktrees", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
     (cjig_dir / "staging" / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
+    ensure_worktrees_gitignore(cjig_dir / "worktrees", top, tracked_init=True)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -200,7 +221,6 @@ def cmd_rules(_args: argparse.Namespace) -> int:
 def cmd_lint(_args: argparse.Namespace) -> int:
     top, main_top, _ = find_git_roots()
     _, _, systems_doc, _ = load_board(main_top)
-    # Prefer working-tree systems.json when on trunk so edits can be checked before committing
     local_sys = top / ".cjig" / "systems.json"
     if local_sys.is_file():
         try:
@@ -221,8 +241,8 @@ def cmd_survey(_args: argparse.Namespace) -> int:
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
     flat = flatten_systems(systems_doc)
     lint_issues = run_code_and_test_lint(top, systems_doc)
+    globber_warnings = check_worktree_globber_hazards(top, config)
 
-    # Check board-build files coverage
     board_files = [
         p.relative_to(top).as_posix()
         for p in top.rglob("*")
@@ -236,18 +256,19 @@ def cmd_survey(_args: argparse.Namespace) -> int:
             board_code_globs.extend(cfg.get("code", []))
     uncovered_boards = [bf for bf in board_files if not matches_any(bf, board_code_globs)]
 
-    # Check AGENTS.md budget
     agents_lines = len((top / "AGENTS.md").read_text(encoding="utf-8").splitlines()) if (top / "AGENTS.md").is_file() else 0
 
     print(f"Repository: {config.get('name', top.name)} (trunk={trunk}, risk={config.get('risk', 'R0')})")
     print(f"Systems: {len(flat)} | Open jobs: {len(jobs)} | AGENTS.md: {agents_lines} lines")
     if agents_lines > 60:
         print(f"  warning: AGENTS.md is {agents_lines} lines (target <= 45 lines; move overflow to .cjig/process.md)")
+    for gw in globber_warnings:
+        print(f"  {gw}")
     for bf in uncovered_boards:
         print(f"  board-unmapped: '{bf}' covered by no registered board page in systems.json")
     for issue in lint_issues:
         print(f"  {issue}")
-    if not lint_issues and not uncovered_boards:
+    if not lint_issues and not uncovered_boards and not globber_warnings:
         print("Survey clean.")
     return 0
 
@@ -307,12 +328,19 @@ def cmd_open(args: argparse.Namespace) -> int:
     trunk, config, _, jobs = load_board(main_top)
     if current_branch(main_top) != trunk:
         die(f"trunk checkout must be on '{trunk}' to open a job")
-    name = args.name
+    name = args.name.strip()
     if name in jobs:
         die(f"job '{name}' is already open")
+    validate_job_name_for_open(name, jobs)
+
     spec_fp = main_top / args.spec
     if not spec_fp.is_file():
         die(f"spec not found: {args.spec}")
+
+    # R8: enforce upstream dependencies across open jobs, unopened waiting specs, staged entries, and roadmap
+    unsat = unsatisfied_dependencies(main_top, jobs, args.spec, args.after)
+    if unsat:
+        die(f"R8: cannot open '{name}': {'; '.join(unsat)}")
 
     # Check owns collisions against all live open jobs and their branch diffs
     for oname, ocfg in jobs.items():
@@ -343,8 +371,20 @@ def cmd_open(args: argparse.Namespace) -> int:
                 highest = max(highest, int(held_n))
         reserved.setdefault(cname, []).append(highest + 1)
 
-    wt_path = common / "cjig" / "worktrees" / name
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
+    custom_wt_record: str | None = None
+    if args.worktree:
+        raw_wt = Path(args.worktree).expanduser()
+        wt_path = raw_wt.resolve() if raw_wt.is_absolute() else (main_top / raw_wt).resolve()
+        wt_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            custom_wt_record = wt_path.relative_to(main_top.resolve()).as_posix()
+        except ValueError:
+            custom_wt_record = str(wt_path)
+    else:
+        wt_root = worktrees_root(main_top, config)
+        ensure_worktrees_gitignore(wt_root, main_top, tracked_init=False)
+        wt_path = wt_root / file_safe_job_name(name)
+
     branch_exists = run_git(main_top, "rev-parse", "--verify", name).returncode == 0
     wt_args = ["worktree", "add", str(wt_path), name] if branch_exists else ["worktree", "add", "-b", name, str(wt_path), trunk]
     run_git(main_top, *wt_args, check=True)
@@ -355,7 +395,7 @@ def cmd_open(args: argparse.Namespace) -> int:
 
     jobs_disk = main_top / ".cjig" / "jobs.json"
     cur_jobs = json.loads(jobs_disk.read_text(encoding="utf-8")) if jobs_disk.is_file() else {}
-    cur_jobs[name] = {
+    job_rec: dict[str, Any] = {
         "spec": args.spec,
         "state": "building",
         "owns": args.owns,
@@ -363,6 +403,9 @@ def cmd_open(args: argparse.Namespace) -> int:
         "after": args.after,
         "reserved": reserved,
     }
+    if custom_wt_record:
+        job_rec["worktree"] = custom_wt_record
+    cur_jobs[name] = job_rec
     write_json(jobs_disk, cur_jobs)
     print(f"Opened job '{name}' at worktree: {wt_path}")
     print(f"  spec:   {args.spec}")
@@ -403,7 +446,6 @@ def cmd_catch_up(_args: argparse.Namespace) -> int:
     if p.returncode == 0:
         print(f"cjig: caught up cleanly with {trunk}")
         return 0
-    # Auto-resolve append-only conflicts if configured
     append_globs = list(config.get("append_files", [])) + ["CHANGELOG.md"]
     unmerged = run_git(top, "diff", "--name-only", "--diff-filter=U").stdout.splitlines()
     for rel in unmerged:
@@ -430,7 +472,6 @@ def cmd_queue(args: argparse.Namespace) -> int:
         print(f"cjig queue: cores={cores}, budget={budget}, slots={width}, min_cores_per_run={per_slot_width}")
         return 0
 
-    # Acquire first free slot lock in order; block on slot 0..width-1 round-robin
     slot_fds = [os.open(str(qdir / f"slot-{i}.lock"), os.O_CREAT | os.O_RDWR, 0o644) for i in range(width)]
     chosen_fd = None
     waited = False
@@ -472,22 +513,6 @@ def cmd_queue(args: argparse.Namespace) -> int:
 
 def _latest_review_for_job(common: Path, job: str) -> list[dict[str, Any]]:
     return [r for r in _read_jsonl(_state_dir(common) / "reviews.jsonl") if r.get("job") == job]
-
-
-def _strikes_for_job(top: Path, common: Path, job: str) -> tuple[int, int]:
-    """Return (code_blocking_strikes, open_evidence_gaps) in current part."""
-    recs = _latest_review_for_job(common, job)
-    # A committed Bug-for: <job> spec resets the 3-strike gate for one investigator round + 3 fresh strikes
-    bug_specs = [
-        p for p in (top / ".cjig" / "specs").glob("*.md")
-        if re.search(rf"^Bug-for:\s*{re.escape(job)}\s*$", p.read_text(encoding="utf-8", errors="ignore"), re.M)
-    ] if (top / ".cjig" / "specs").is_dir() else []
-    strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-    limit = 3 + (4 * len(bug_specs))
-    open_ev = int(recs[-1].get("evidence", 0)) if recs else 0
-    if recs and recs[-1].get("evidence_cleared"):
-        open_ev = 0
-    return strikes, max(0, strikes - (limit - 3)) if bug_specs else strikes
 
 
 def cmd_reviewed(args: argparse.Namespace) -> int:
@@ -545,7 +570,7 @@ def cmd_ruled(args: argparse.Namespace) -> int:
 
 def cmd_check(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, _ = load_board(main_top)
+    trunk, config, systems_doc, jobs = load_board(main_top)
     local_sys = top / ".cjig" / "systems.json"
     if local_sys.is_file():
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
@@ -554,7 +579,10 @@ def cmd_check(args: argparse.Namespace) -> int:
     prior = _read_jsonl(checks_log)
     passed_hashes = {(r.get("part"), r.get("input_hash")) for r in prior if r.get("passed")}
 
-    # Determine owed parts
+    if top.resolve() == main_top.resolve() and jobs:
+        for gw in check_worktree_globber_hazards(top, config):
+            print(f"cjig: {gw}", file=sys.stderr)
+
     if args.parts:
         target_systems = args.parts
     elif args.full:
@@ -564,7 +592,6 @@ def cmd_check(args: argparse.Namespace) -> int:
         changed = [ln.strip() for ln in diff_p.stdout.splitlines() if ln.strip()]
         target_systems, _ = touched_systems_for_paths(changed, systems_doc)
 
-    # Always run fast cjig lint first
     lint_errs = run_code_and_test_lint(top, systems_doc)
     if lint_errs:
         for e in lint_errs:
@@ -613,6 +640,34 @@ def cmd_check(args: argparse.Namespace) -> int:
     return rc
 
 
+def _preserve_spec_meta_on_handoff(spec_fp: Path, note_fp: Path) -> None:
+    if not spec_fp.is_file() or not note_fp.is_file():
+        return
+    hdrs = extract_spec_headers(spec_fp.read_text(encoding="utf-8", errors="ignore"))
+    ntxt = note_fp.read_text(encoding="utf-8")
+    nlines = ntxt.splitlines()
+    has_scope = any(ln.startswith("- **Scope:**") for ln in nlines)
+    has_source = any(ln.startswith("- **Source:**") for ln in nlines)
+    extra: list[str] = []
+    if hdrs["scope"] and not has_scope:
+        extra.append(f"- **Scope:** {hdrs['scope']}")
+    if hdrs["sources"] and not has_source:
+        for src_ln in hdrs["sources"]:
+            extra.append(f"- **Source:** {src_ln}")
+    if not extra:
+        return
+    out: list[str] = []
+    inserted = False
+    for ln in nlines:
+        out.append(ln)
+        if not inserted and ln.startswith("- **Spec:**"):
+            out.extend(extra)
+            inserted = True
+    if not inserted:
+        out = [*extra, *out]
+    note_fp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+
+
 def cmd_handoff(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, systems_doc, jobs = load_board(main_top)
@@ -632,7 +687,6 @@ def cmd_handoff(args: argparse.Namespace) -> int:
 
     hunk_hash = compute_code_hunk_hash(top, trunk, systems_doc)
     recs = _latest_review_for_job(common, job)
-    # Paperwork-only branch changes (hunk_hash matches empty diff) need no code review!
     empty_hash = compute_code_hunk_hash(main_top, trunk, systems_doc)
     if hunk_hash != empty_hash:
         matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
@@ -656,20 +710,35 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                     covering_pages.append(pg)
     t4_lines = detect_t4_assertion_shrink(top, mb)
 
+    spec_meta = {"scope": "", "sources": []}
+    spec_fp = top / spec_rel
+    if not spec_fp.is_file() and (main_top / spec_rel).is_file():
+        spec_fp = main_top / spec_rel
+    if spec_fp.is_file():
+        spec_meta = extract_spec_headers(spec_fp.read_text(encoding="utf-8", errors="ignore"))
+
     date_str = dt.date.today().isoformat()
-    safe_job = job.replace("/", "-")
+    safe_job = file_safe_job_name(job)
     note_path = top / ".cjig" / "handoffs" / f"{safe_job}-{date_str}.md"
     fold_lines = [f"- [x] {pg}: verified current" for pg in covering_pages] or ["- (no system code pages touched)"]
     fold_lines.extend(t4_lines)
 
-    note_body = "\n".join([
-        f"# Handoff: {job}",
-        "",
-        f"- **Spec:** {spec_rel}",
+    meta_lines = [f"- **Spec:** {spec_rel}"]
+    if spec_meta["scope"]:
+        meta_lines.append(f"- **Scope:** {spec_meta['scope']}")
+    for src_ln in spec_meta["sources"]:
+        meta_lines.append(f"- **Source:** {src_ln}")
+    meta_lines.extend([
         f"- **Commit:** {head_sha(top)}",
         f"- **Code-Hunk-Hash:** {hunk_hash}",
         f"- **Partial:** {'yes' if args.partial else 'no'}",
-        f"- **Deferred:** none",
+        "- **Deferred:** none",
+    ])
+
+    note_body = "\n".join([
+        f"# Handoff: {job}",
+        "",
+        *meta_lines,
         "",
         "## Summary",
         "Built and verified spec deliverables.",
@@ -692,7 +761,7 @@ def _newest_handoff_note(repo: Path, job: str) -> tuple[Path, dict[str, str]] | 
     hdir = repo / ".cjig" / "handoffs"
     if not hdir.is_dir():
         return None
-    safe = job.replace("/", "-")
+    safe = file_safe_job_name(job)
     notes = sorted(hdir.glob(f"{safe}-*.md"))
     if not notes:
         return None
@@ -708,17 +777,17 @@ def _newest_handoff_note(repo: Path, job: str) -> tuple[Path, dict[str, str]] | 
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
-    top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, jobs = load_board(main_top)
+    _, main_top, common = find_git_roots()
+    trunk, config, systems_doc, jobs = load_board(main_top)
     job = args.job
     if job not in jobs:
         die(f"no open job '{job}'")
     jcfg = jobs[job]
-    for dep_job in jcfg.get("after", []):
-        if dep_job in jobs:
-            die(f"R8: job '{job}' waits on '{dep_job}' to merge first")
+    unsat = unsatisfied_dependencies(main_top, jobs, str(jcfg.get("spec", "")), jcfg.get("after", []))
+    if unsat:
+        die(f"R8: job '{job}' waits on upstream work: {'; '.join(unsat)}")
 
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     target_repo = wt if wt.is_dir() else main_top
     found = _newest_handoff_note(target_repo, job)
     if not found:
@@ -731,8 +800,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
     if meta.get("Code-Hunk-Hash") and meta["Code-Hunk-Hash"] != current_hash:
         die(f"job '{job}' code changed since handoff note ({meta['Code-Hunk-Hash']} != {current_hash}); hand off again")
 
-    # Verify touched system parts have passing input hashes (or run check on scratch merge)
-    gate_dir = common / "cjig" / "worktrees" / f"_gate-{job}"
+    gate_dir = gate_worktree_path(main_top, config, job)
     if gate_dir.exists():
         run_git(main_top, "worktree", "remove", "--force", str(gate_dir))
     branch = jcfg.get("branch", job)
@@ -792,16 +860,16 @@ def cmd_merge(args: argparse.Namespace) -> int:
     if jcfg.get("state") != "gated":
         die(f"job '{job}' is '{jcfg.get('state')}', not 'gated' (run: cjig gate {job})")
 
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     branch = jcfg.get("branch", job)
     tip_repo = wt if wt.is_dir() else main_top
     tip_hash = compute_code_hunk_hash(tip_repo, trunk, systems_doc) if wt.is_dir() else jcfg.get("gated_hunk_hash")
     if jcfg.get("gated_hunk_hash") and tip_hash != jcfg.get("gated_hunk_hash"):
         die(f"job '{job}' code changed since gate ({jcfg['gated_hunk_hash']} != {tip_hash}); re-run cjig gate {job}")
 
+    retarget_roadmap_touches_on_rename(main_top, trunk, branch)
     run_git(main_top, "merge", "--no-commit", "--no-ff", branch, check=True)
 
-    # Remove job from jobs.json, number pending records, remove completed spec
     jobs_disk = main_top / ".cjig" / "jobs.json"
     cur_jobs = json.loads(jobs_disk.read_text(encoding="utf-8"))
     cur_jobs.pop(job, None)
@@ -814,6 +882,8 @@ def cmd_merge(args: argparse.Namespace) -> int:
     spec_rel = jcfg.get("spec", "")
     found_note = _newest_handoff_note(main_top, job)
     if spec_rel and (main_top / spec_rel).is_file():
+        if found_note is not None:
+            _preserve_spec_meta_on_handoff(main_top / spec_rel, found_note[0])
         if not found_note or found_note[1].get("Partial") != "yes":
             (main_top / spec_rel).unlink()
 
@@ -830,10 +900,19 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
     if wt.is_dir():
         st = run_git(wt, "status", "--porcelain")
-        if not st.stdout.strip():
-            run_git(main_top, "worktree", "remove", str(wt), check=False)
+        if st.stdout.strip():
+            print(
+                f"cjig: warning: worktree '{wt}' has uncommitted changes; kept worktree and branch '{branch}' intact."
+            )
+        else:
+            ig = run_git(wt, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
+            ignored_items = [ln.strip() for ln in ig.stdout.splitlines() if ln.strip()]
+            run_git(main_top, "worktree", "remove", "--force", str(wt), check=False)
             run_git(main_top, "branch", "-d", branch, check=False)
-    print(f"cjig: merged '{job}' into '{trunk}' and cleaned up worktree/branch.")
+            if ignored_items:
+                preview = ", ".join(ignored_items[:5]) + ("..." if len(ignored_items) > 5 else "")
+                print(f"cjig: removed {len(ignored_items)} gitignored path(s) alongside worktree ({preview})")
+    print(f"cjig: merged '{job}' into '{trunk}'.")
     return 0
 
 
@@ -843,59 +922,111 @@ def cmd_status(_args: argparse.Namespace) -> int:
     print(f"Board: {config.get('name', main_top.name)} | trunk={trunk} | risk={config.get('risk', 'R0')}")
     if not jobs:
         print("  No open jobs.")
-        return 0
-    for jname, jcfg in jobs.items():
-        recs = _latest_review_for_job(common, jname)
-        strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-        print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes}")
+    else:
+        for jname, jcfg in jobs.items():
+            recs = _latest_review_for_job(common, jname)
+            strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
+            wt = job_worktree_path(main_top, common, jname, jobs, config)
+            print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes} | wt={wt}")
+
+    inbound, stg_errs = collect_inbound_staged(main_top)
+    triage = load_triage(common)
+    if inbound or stg_errs:
+        fb_count = sum(1 for it in inbound if it["kind"] == "feedback")
+        concluded_count = sum(
+            1 for it in inbound if triage.get(it["name"], {}).get("call") == "concluded"
+        )
+        fb_note = f" ({fb_count} feedback, {concluded_count} concluded)" if fb_count else ""
+        print(f"  Staged: {len(inbound)} file(s){fb_note}")
+        for err in stg_errs:
+            print(f"  ! invalid staged file: {err}")
     return 0
 
 
 def cmd_next(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
-    trunk, _, systems_doc, jobs = load_board(main_top)
+    trunk, config, systems_doc, jobs = load_board(main_top)
+
+    if not args.job and top.resolve() == main_top.resolve():
+        inbound, _ = collect_inbound_staged(main_top)
+        triage = load_triage(common)
+        fb_untriaged = [
+            it for it in inbound
+            if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") != "concluded"
+        ]
+        fb_concluded = [
+            it for it in inbound
+            if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") == "concluded"
+        ]
+        if fb_untriaged:
+            print(
+                f"feedback triage: {len(fb_untriaged)} untriaged report(s) waiting -> "
+                f"activate cjig-fix (`cjig staging`)"
+            )
+        for cit in fb_concluded:
+            about = triage.get(cit["name"], {}).get("about", "")
+            print(
+                f"owner decision on '{cit['name']}': concluded ({about}) -> "
+                f"`cjig staging drop {cit['name']}` or keep waiting"
+            )
+
     targets = [args.job] if args.job else list(jobs.keys())
-    if not targets:
-        print("No open jobs. Draft a spec in .cjig/specs/<task>.md and run 'cjig open'.")
+    if targets:
+        for jname in targets:
+            if jname not in jobs:
+                die(f"no open job '{jname}'")
+            jcfg = jobs[jname]
+            if jcfg.get("state") == "gated":
+                print(f"{jname}: next = merge (owner's word: cjig merge {jname})")
+                continue
+            wt = job_worktree_path(main_top, common, jname, jobs, config)
+            repo = wt if wt.is_dir() else top
+            hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
+            recs = _latest_review_for_job(common, jname)
+            strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
+            matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
+            note = _newest_handoff_note(repo, jname)
+            if strikes >= 3:
+                print(f"{jname}: next = investigate (3 code strikes -> run /cjig-investigator, new session)")
+            elif not matching:
+                step = "review-change" if recs else "review-work"
+                print(f"{jname}: next = {step} (fresh reviewer session; hunk={hunk_hash})")
+            elif int(matching[-1].get("blocking", 0)) > 0:
+                print(f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> worker session)")
+            elif int(matching[-1].get("evidence", 0)) > 0 and not matching[-1].get("evidence_cleared"):
+                print(f"{jname}: next = supply evidence or owner ruling (cjig ruled {jname} '<words>'; 0 strikes)")
+            elif not note or note[1].get("Code-Hunk-Hash") != hunk_hash:
+                print(f"{jname}: next = handoff (cjig handoff --spec {jcfg.get('spec')})")
+            else:
+                print(f"{jname}: next = gate (hubnode: cjig gate {jname})")
         return 0
-    for jname in targets:
-        if jname not in jobs:
-            die(f"no open job '{jname}'")
-        jcfg = jobs[jname]
-        if jcfg.get("state") == "gated":
-            print(f"{jname}: next = merge (owner's word: cjig merge {jname})")
-            continue
-        wt = common / "cjig" / "worktrees" / jname
-        repo = wt if wt.is_dir() else top
-        hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
-        recs = _latest_review_for_job(common, jname)
-        strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
-        matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
-        note = _newest_handoff_note(repo, jname)
-        if strikes >= 3:
-            print(f"{jname}: next = investigate (3 code strikes -> run /cjig-investigator, new session)")
-        elif not matching:
-            step = "review-change" if recs else "review-work"
-            print(f"{jname}: next = {step} (fresh reviewer session; hunk={hunk_hash})")
-        elif int(matching[-1].get("blocking", 0)) > 0:
-            print(f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> worker session)")
-        elif int(matching[-1].get("evidence", 0)) > 0 and not matching[-1].get("evidence_cleared"):
-            print(f"{jname}: next = supply evidence or owner ruling (cjig ruled {jname} '<words>'; 0 strikes)")
-        elif not note or note[1].get("Code-Hunk-Hash") != hunk_hash:
-            print(f"{jname}: next = handoff (cjig handoff --spec {jcfg.get('spec')})")
-        else:
-            print(f"{jname}: next = gate (hubnode: cjig gate {jname})")
+
+    rm_hints = roadmap_next_steps(main_top, jobs)
+    inbound_all, _ = collect_inbound_staged(main_top)
+    non_fb_staged = [
+        it for it in inbound_all
+        if it["kind"] != "feedback" and not is_staged_held_in_roadmap(main_top, it["name"])
+    ]
+    if rm_hints:
+        for h in rm_hints:
+            print(h)
+        return 0
+    if non_fb_staged:
+        print(f"staged next: cjig staging resolve {non_fb_staged[0]['name']} ({len(non_fb_staged)} loose staged file(s))")
+        return 0
+    if not inbound_all:
+        print("No open jobs. Draft a spec in .cjig/specs/<task>.md and run 'cjig open'.")
     return 0
 
 
 def cmd_brief(args: argparse.Namespace) -> int:
     _, main_top, common = find_git_roots()
-    trunk, _, _, jobs = load_board(main_top)
+    trunk, config, _, jobs = load_board(main_top)
     job = args.job
     if job not in jobs:
         die(f"no open job '{job}'")
     jcfg = jobs[job]
-    wt = common / "cjig" / "worktrees" / job
+    wt = job_worktree_path(main_top, common, job, jobs, config)
     if args.role == "review":
         print(
             f"Fresh-context adversarial review for job '{job}' in worktree {wt}.\n"
@@ -917,6 +1048,76 @@ def cmd_brief(args: argparse.Namespace) -> int:
     return 0
 
 
+def _dispatch_repos(args: argparse.Namespace) -> int:
+    rargs = list(args.repos_args)
+    known = {"list", "add", "rename", "remove", "alias", "which"}
+    if not rargs:
+        args.repos_cmd = "list"
+        args.arg1 = None
+        args.arg2 = None
+    elif rargs[0] in known:
+        args.repos_cmd = rargs[0]
+        args.arg1 = rargs[1] if len(rargs) > 1 else None
+        args.arg2 = rargs[2] if len(rargs) > 2 else None
+    else:
+        die(f"unknown repos subcommand '{rargs[0]}'")
+    return cmd_repos(args)
+
+
+def _dispatch_staging(args: argparse.Namespace) -> int:
+    sargs = list(args.staging_args)
+    known = {"list", "check", "resolve", "drop", "conclude"}
+    if args.conclude:
+        args.staging_cmd = "conclude"
+        args.files = sargs
+    elif not sargs:
+        args.staging_cmd = "list"
+        args.files = []
+    elif sargs[0] in known:
+        args.staging_cmd = sargs[0]
+        args.files = sargs[1:]
+    else:
+        die(f"unknown staging subcommand '{sargs[0]}'")
+    return cmd_staging(
+        args,
+        on_spec_resolved=rewrite_held_staged_to_spec,
+        is_staged_held=is_staged_held_in_roadmap,
+    )
+
+
+def _dispatch_roadmap(args: argparse.Namespace) -> int:
+    rmargs = list(args.roadmap_args)
+    args.roadmap_cmd = None
+    args.holder = None
+    args.entries = []
+    args.scope = None
+    args.target_phase = None
+    if rmargs:
+        cmd0 = rmargs[0]
+        if cmd0 == "show":
+            args.roadmap_cmd = "show"
+        elif cmd0 == "hold":
+            if len(rmargs) < 3:
+                die("usage: cjig roadmap hold <holder> <entry>...")
+            args.roadmap_cmd = "hold"
+            args.holder = rmargs[1]
+            args.entries = rmargs[2:]
+        elif cmd0 == "unhold":
+            if len(rmargs) < 2:
+                die("usage: cjig roadmap unhold <entry>...")
+            args.roadmap_cmd = "unhold"
+            args.entries = rmargs[1:]
+        elif cmd0 == "place":
+            if len(rmargs) != 3:
+                die("usage: cjig roadmap place <scope> <phase>")
+            args.roadmap_cmd = "place"
+            args.scope = rmargs[1]
+            args.target_phase = rmargs[2]
+        else:
+            die(f"unknown roadmap subcommand '{cmd0}'")
+    return cmd_roadmap(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="cjig", description="carbon-jig: lightweight deterministic repo & multi-agent harness")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -931,7 +1132,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("install-hooks", help="install git hooks and enable checkout")
     sp.set_defaults(func=cmd_install_hooks)
 
-    sp = sub.add_parser("rules", help="run pre-commit rules (R1-R7, D1-D4, F1)")
+    sp = sub.add_parser("rules", help="run pre-commit rules (R1-R8, D1-D4, F1, roadmap)")
     sp.set_defaults(func=cmd_rules)
 
     sp = sub.add_parser("lint", help="run mechanical code & test checks (C1-C2, T1-T3)")
@@ -948,6 +1149,44 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("files", nargs="+")
     sp.set_defaults(func=cmd_reading_list)
 
+    sp = sub.add_parser("repos", help="manage shared ~/.config/jig/repos.json registry")
+    sp.add_argument("repos_args", nargs="*")
+    sp.add_argument("--remove", dest="remove_alias", action="store_true")
+    sp.set_defaults(func=_dispatch_repos)
+
+    sp = sub.add_parser("staging", help="inspect, validate, resolve, forward, or drop staged files")
+    sp.add_argument("staging_args", nargs="*")
+    sp.add_argument("--conclude", metavar="FILE")
+    sp.add_argument("--about", default="")
+    sp.add_argument("--reason", default="")
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=_dispatch_staging)
+
+    sp = sub.add_parser("feedback", help="file investigated tool feedback to carbon-jig or ~/.config/jig/feedback")
+    sp.add_argument("--slug", required=True)
+    sp.add_argument("--source", required=True)
+    sp.add_argument("--body-file", required=True)
+    sp.add_argument("--target", default="carbon-jig")
+    sp.add_argument("--from", dest="from_repo", default="")
+    sp.set_defaults(func=cmd_feedback)
+
+    sp = sub.add_parser("roadmap", help="query, chart, hold, place, or edit .cjig/roadmap.json")
+    sp.add_argument("roadmap_args", nargs="*")
+    sp.add_argument("--json", dest="json_out", action="store_true")
+    sp.add_argument("--id", dest="item_id")
+    sp.add_argument("--phase")
+    sp.add_argument("--type", dest="rtype")
+    sp.add_argument("--state")
+    sp.add_argument("--label")
+    sp.add_argument("--draft", action="store_true")
+    sp.add_argument("--edit", action="store_true")
+    sp.add_argument("--file")
+    sp.add_argument("--width", type=int, default=100)
+    sp.add_argument("--after", nargs="*", default=[])
+    sp.add_argument("--text", default="")
+    sp.add_argument("--create-scope", action="store_true")
+    sp.set_defaults(func=_dispatch_roadmap)
+
     sp = sub.add_parser("open", help="open a parallel job in its own worktree")
     sp.add_argument("name")
     sp.add_argument("--spec", required=True)
@@ -955,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--shares", nargs="*", default=[])
     sp.add_argument("--after", nargs="*", default=[])
     sp.add_argument("--reserve", nargs="*", default=[])
+    sp.add_argument("--worktree")
     sp.set_defaults(func=cmd_open)
 
     sp = sub.add_parser("share", help="add shared paths to an open job")
@@ -1009,7 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("status", help="show open jobs and board state")
     sp.set_defaults(func=cmd_status)
 
-    sp = sub.add_parser("next", help="show next step for open job(s)")
+    sp = sub.add_parser("next", help="show next step for open job(s) and roadmap")
     sp.add_argument("job", nargs="?")
     sp.set_defaults(func=cmd_next)
 

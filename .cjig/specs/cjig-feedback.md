@@ -52,7 +52,7 @@ Give `carbon-jig` full parity with original `jig`'s end-to-end tool-feedback loo
 - `plugin/templates/cjig/rules/rules-workflow.md`, `.cjig/rules/rules-workflow.md`
 - `plugin/hooks/session_start.py`
 - `plugin/skills/cjig-feedback/SKILL.md`, `plugin/skills/cjig-fix/SKILL.md`, `plugin/skills/cjig-repos/SKILL.md`, `plugin/skills/cjig-stage/SKILL.md`, `plugin/skills/cjig-hub/SKILL.md`
-- `docs/engine.md`, `docs/plugin.md`
+- `docs/engine.md`, `docs/plugin.md`, `README.md`, `plugin/README.md`
 - `tests/smoke.py`
 
 ## Alternatives considered

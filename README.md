@@ -32,7 +32,7 @@ python3 ~/.gemini/config/plugins/carbon-jig/templates/cjig/cjig.py init --archet
 
 ## Working on `carbon-jig`
 
-- `src/cjig/` — Modular Python source (`core.py`, `rules_engine.py`, `code_test_lint.py`, `workflow.py`).
+- `src/cjig/` — Modular Python source (`core.py`, `repos_staging.py`, `roadmap.py`, `rules_engine.py`, `code_test_lint.py`, `workflow.py`).
 - `python3 scripts/build_cjig.py` — Compiles `src/cjig/` into `plugin/templates/cjig/cjig.py` and `.cjig/cjig.py`.
 - `python3 .cjig/cjig.py check --full` — Verifies bundle freshness, `cjig lint`, plugin manifest/hook schemas, and runs `tests/smoke.py` end to end in throwaway git repositories.
 - `docs/` — System pages (`docs/engine.md`, `docs/plugin.md`).

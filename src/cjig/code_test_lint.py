@@ -298,7 +298,10 @@ def check_worktree_globber_hazards(root: Path, config: dict[str, Any] | None = N
     wt_top_dir = wt_rel.split("/", 1)[0]
 
     warnings: list[str] = []
+    wt_resolved = wt_root.resolve()
     for path, rel in _iter_repo_files(root):
+        if not wt_resolved.is_relative_to(path.parent.resolve()):
+            continue
         name = path.name
         if re.match(r"^tsconfig(?:\.[^/]+)?\.json$", name):
             doc = _parse_jsonc_lenient(path.read_text(encoding="utf-8", errors="ignore"))

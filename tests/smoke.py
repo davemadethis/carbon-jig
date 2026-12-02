@@ -306,7 +306,10 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertIn("lacks '.cjig' in \"exclude\"", surv_warn.stdout)
 
         (repo / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}, "exclude": ["node_modules", ".cjig"]}\n', encoding="utf-8")
-        run_cmd(repo, "git", "add", "tsconfig.json")
+        # Nested subpackage tsconfig cannot traverse root .cjig/worktrees -> no false-positive warning!
+        (repo / "packages" / "ui").mkdir(parents=True)
+        (repo / "packages" / "ui" / "tsconfig.json").write_text('{"compilerOptions": {"strict": true}}\n', encoding="utf-8")
+        run_cmd(repo, "git", "add", "-A")
         self.assertEqual(run_cmd(repo, "git", "commit", "-m", "exclude .cjig").returncode, 0)
         surv_ok = run_cmd(repo, sys.executable, str(CJIG_BIN), "survey", env_extra=self.env)
         self.assertIn("Survey clean.", surv_ok.stdout)
@@ -317,7 +320,12 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertIn("reserved for gate scratch", bad_gate.stderr)
 
         # Stem collision: feat/x collides with feat-x
-        op1 = run_cmd(repo, sys.executable, str(CJIG_BIN), "open", "feat/x", "--spec", ".cjig/specs/a.md", env_extra=self.env)
+        op1 = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "feat/x",
+            "--spec", ".cjig/specs/a.md",
+            "--owns", "src/calc/math_logic.py",
+            env_extra=self.env,
+        )
         self.assertEqual(op1.returncode, 0, op1.stderr)
         run_cmd(repo, "git", "add", ".cjig/jobs.json")
         run_cmd(repo, "git", "commit", "-m", "open feat/x")
@@ -326,8 +334,69 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(op_collide.returncode, 2)
         self.assertIn("collides with already-open job 'feat/x'", op_collide.stderr)
 
-        # SessionStart hook detects relocated worktree outside .git/
+        # Open sibling job-b to prove R1, R2, R4, and R5 across relocated worktrees!
+        op2 = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "job-b",
+            "--spec", ".cjig/specs/b.md",
+            "--owns", "tests/test_calc.py",
+            env_extra=self.env,
+        )
+        self.assertEqual(op2.returncode, 0, op2.stderr)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "open job-b").returncode, 0)
+
         wt = (repo / ".cjig" / "worktrees" / "feat-x").resolve()
+        wt_b = (repo / ".cjig" / "worktrees" / "job-b").resolve()
+
+        # R4: job-b cannot touch src/calc/math_logic.py (owned exclusively by feat/x)
+        (wt_b / "src" / "calc" / "math_logic.py").write_text("SCHEMA_VERSION = 42\n", encoding="utf-8")
+        run_cmd(wt_b, "git", "add", "src/calc/math_logic.py")
+        r4_fail = run_cmd(wt_b, "git", "commit", "-m", "steal owned file")
+        self.assertNotEqual(r4_fail.returncode, 0)
+        self.assertIn("R4:", r4_fail.stderr)
+        run_cmd(wt_b, "git", "reset", "HEAD", "src/calc/math_logic.py")
+        run_cmd(wt_b, "git", "checkout", "--", "src/calc/math_logic.py")
+
+        # R5: job worktree cannot edit .cjig/config.json
+        (wt_b / ".cjig" / "config.json").write_text('{"trunk": "main", "risk": "R1"}\n', encoding="utf-8")
+        run_cmd(wt_b, "git", "add", ".cjig/config.json")
+        r5_fail = run_cmd(wt_b, "git", "commit", "-m", "edit board file off trunk")
+        self.assertNotEqual(r5_fail.returncode, 0)
+        self.assertIn("R5:", r5_fail.stderr)
+        run_cmd(wt_b, "git", "reset", "HEAD", ".cjig/config.json")
+        run_cmd(wt_b, "git", "checkout", "--", ".cjig/config.json")
+
+        # R2: stray branch inside worktree not matching any open job is refused
+        run_cmd(wt_b, "git", "checkout", "-b", "rogue-branch")
+        (wt_b / "rogue.txt").write_text("x\n", encoding="utf-8")
+        run_cmd(wt_b, "git", "add", "rogue.txt")
+        r2_fail = run_cmd(wt_b, "git", "commit", "-m", "rogue commit")
+        self.assertNotEqual(r2_fail.returncode, 0)
+        self.assertIn("R2:", r2_fail.stderr)
+        run_cmd(wt_b, "git", "reset", "HEAD", "rogue.txt")
+        (wt_b / "rogue.txt").unlink()
+        run_cmd(wt_b, "git", "checkout", "job-b")
+
+        # R1: trunk checkout switching off main while jobs are open is refused on commit
+        run_cmd(repo, "git", "checkout", "-b", "trunk-drift")
+        (repo / "drift.txt").write_text("x\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", "drift.txt")
+        r1_fail = run_cmd(repo, "git", "commit", "-m", "drift on trunk checkout")
+        self.assertNotEqual(r1_fail.returncode, 0)
+        self.assertIn("R1:", r1_fail.stderr)
+        run_cmd(repo, "git", "reset", "HEAD", "drift.txt")
+        (repo / "drift.txt").unlink()
+        run_cmd(repo, "git", "checkout", "main")
+
+        # Close job-b so feat/x merges cleanly
+        run_cmd(repo, "git", "worktree", "remove", "--force", str(wt_b))
+        jobs_doc = json.loads((repo / ".cjig" / "jobs.json").read_text(encoding="utf-8"))
+        jobs_doc.pop("job-b", None)
+        (repo / ".cjig" / "jobs.json").write_text(json.dumps(jobs_doc, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        run_cmd(repo, "git", "commit", "-m", "drop job-b")
+
+        # SessionStart hook detects relocated worktree outside .git/
         ss = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "session_start.py")],
             input=json.dumps({"cwd": str(wt), "workspacePaths": [str(repo)]}),
@@ -467,17 +536,24 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertFalse(fb1_path.exists())
 
-        # Bidirectional staging: forward outbound to original jig (.jig/project/staging/) & map inbound .jig/project/specs/
+        # Bidirectional staging: forward outbound to original jig (.jig/project/staging/) mapping .cjig/specs/ -> .jig/project/specs/
+        # AND allow inline YAML '#' comments documented in cjig-stage/SKILL.md!
         out_to_jig = app / ".cjig" / "staging" / "for-legacy.md"
         out_to_jig.write_text(
-            "---\nstaged: true\ntarget: legacy-jig\nkind: spec\nchange: new\n"
-            "destination: .jig/project/specs/for-legacy.md\nsource: \"The owner, 2026-12-02: 'stage it'\"\nstatus: staged\n---\n"
+            "---\nstaged: true\ntarget: legacy-jig\nkind: spec          # spec | doc\nchange: new         # new | update\n"
+            "destination: .cjig/specs/for-legacy.md\nsource: \"The owner, 2026-12-02: 'stage it'\"\nstatus: staged\n---\n"
             "# for-legacy: spec\n\n## Intent\nx\n",
             encoding="utf-8",
         )
+        self.assertEqual(
+            run_cmd(self.tmp_root, sys.executable, str(CJIG_BIN), "staging", "check", str(out_to_jig), env_extra=self.env).returncode,
+            0,
+        )
         fwd = run_cmd(app, sys.executable, str(CJIG_BIN), "staging", "resolve", "for-legacy.md", env_extra=self.env)
         self.assertEqual(fwd.returncode, 0, fwd.stderr)
-        self.assertTrue((old_jig / ".jig" / "project" / "staging" / "for-legacy.md").is_file())
+        forwarded_fp = old_jig / ".jig" / "project" / "staging" / "for-legacy.md"
+        self.assertTrue(forwarded_fp.is_file())
+        self.assertIn("destination: .jig/project/specs/for-legacy.md", forwarded_fp.read_text(encoding="utf-8"))
 
         in_from_jig = app / ".cjig" / "staging" / "from-jig.md"
         in_from_jig.write_text(
@@ -530,8 +606,29 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertNotEqual(c_ring.returncode, 0)
         self.assertIn("dependency cycle (ring)", c_ring.stderr)
 
-        # 4. STAGED_CITE refused on specs/docs citing transient .cjig/staging/<file>.md
+        # 4. Self-wait, unheld tracked .cjig/staging/ file, and STAGED_CITE refused by pre-commit hook
+        (repo / ".cjig" / "roadmap.json").write_text(json.dumps({
+            "phases": [{"name": "Phase 1", "scopes": [{"id": "s1", "after": ["Phase 1/s1"], "holds": []}]}],
+            "no_phase": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        run_cmd(repo, "git", "add", ".cjig/roadmap.json")
+        c_self = run_cmd(repo, "git", "commit", "-m", "self wait")
+        self.assertNotEqual(c_self.returncode, 0)
+        self.assertIn("self-wait", c_self.stderr)
+        run_cmd(repo, "git", "reset", "HEAD", ".cjig/roadmap.json")
         run_cmd(repo, "git", "checkout", "--", ".cjig/roadmap.json")
+
+        (repo / ".cjig" / "staging" / "unheld.md").write_text(
+            "---\nstaged: true\ntarget: rm-hooks-repo\nkind: spec\nchange: new\n"
+            "destination: .cjig/specs/unheld.md\nsource: test\nstatus: staged\n---\n# unheld\nbody\n",
+            encoding="utf-8",
+        )
+        run_cmd(repo, "git", "add", "-f", ".cjig/staging/unheld.md")
+        c_unheld = run_cmd(repo, "git", "commit", "-m", "track unheld staging")
+        self.assertNotEqual(c_unheld.returncode, 0)
+        self.assertIn("unheld staging file", c_unheld.stderr)
+        run_cmd(repo, "git", "rm", "-f", ".cjig/staging/unheld.md")
+
         (repo / ".cjig" / "specs" / "bad-cite.md").write_text(
             "# bad-cite\n\nSee `.cjig/staging/temp.md`.\n", encoding="utf-8"
         )
@@ -611,17 +708,17 @@ class CarbonJigSmokeTests(unittest.TestCase):
         run_cmd(repo, "git", "add", ".cjig/roadmap.json")
         self.assertEqual(run_cmd(repo, "git", "commit", "-m", "seed Phase 1").returncode, 0)
 
-        # Stage parallel roots (core-a, board-b) feeding join (subsys-join)
+        # Stage parallel roots with numbered staged filenames (01-core-a.md -> .cjig/specs/core-a.md) feeding join (02-subsys-join.md -> .cjig/specs/subsys-join.md)
         stg_dir = repo / ".cjig" / "staging"
-        for fname, after_hdr in (
-            ("core-a.md", ""),
-            ("board-b.md", ""),
-            ("subsys-join.md", "after: [core-a.md, board-b.md]\n"),
+        for fname, dest_name, after_hdr in (
+            ("01-core-a.md", "core-a.md", ""),
+            ("board-b.md", "board-b.md", ""),
+            ("02-subsys-join.md", "subsys-join.md", "after: [01-core-a.md, board-b.md]\n"),
         ):
-            stem = fname[:-3]
+            stem = dest_name[:-3]
             (stg_dir / fname).write_text(
                 f"---\nstaged: true\ntarget: dag-repo\nkind: spec\nchange: new\n"
-                f"destination: .cjig/specs/{fname}\nsource: \"The owner, 2026-12-02: 'stage {stem}'\"\n"
+                f"destination: .cjig/specs/{dest_name}\nsource: \"The owner, 2026-12-02: 'stage {stem}'\"\n"
                 f"{after_hdr}status: staged\n---\n"
                 f"# {stem}: spec\n\nScope: No phase\n\n## Intent\nBuild {stem}.\n\n## Done when\n- [ ] ok\n",
                 encoding="utf-8",
@@ -630,7 +727,7 @@ class CarbonJigSmokeTests(unittest.TestCase):
         # Hold all 3 as an unphased scope No phase/tamble-sim (tracks staged files via git add -f!)
         h_res = run_cmd(
             repo, sys.executable, str(CJIG_BIN), "roadmap", "hold", "No phase/tamble-sim",
-            "staged:core-a.md", "staged:board-b.md", "staged:subsys-join.md",
+            "staged:01-core-a.md", "staged:board-b.md", "staged:02-subsys-join.md",
             "--text", "TAMBLE simulator scope",
             env_extra=self.env,
         )
@@ -640,14 +737,15 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(c_held.returncode, 0, c_held.stderr)
 
         # Resolving join before roots is refused!
-        r_premature = run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "resolve", "subsys-join.md", env_extra=self.env)
+        r_premature = run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "resolve", "02-subsys-join.md", env_extra=self.env)
         self.assertEqual(r_premature.returncode, 2)
         self.assertIn("upstream staged file(s) still unresolved", r_premature.stderr)
 
-        # Resolve roots in parallel, then join -> roadmap rewrites staged:* to spec:* preserving DAG!
-        for fn in ("core-a.md", "board-b.md", "subsys-join.md"):
+        # Resolve roots in parallel, then join -> roadmap rewrites staged:* (including 01-core-a.md -> spec:core-a) preserving DAG!
+        for fn in ("01-core-a.md", "board-b.md", "02-subsys-join.md"):
             r_ok = run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "resolve", fn, env_extra=self.env)
             self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("After: core-a, board-b", (repo / ".cjig" / "specs" / "subsys-join.md").read_text(encoding="utf-8"))
         run_cmd(repo, "git", "add", "-A")
         self.assertEqual(run_cmd(repo, "git", "commit", "-m", "resolve tamble-sim specs").returncode, 0)
 
@@ -681,6 +779,25 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(r8_open.returncode, 2)
         self.assertIn("R8:", r8_open.stderr)
         self.assertIn("core-a", r8_open.stderr)
+
+        # R8 also blocks scope-qualified entry refs (Phase 1/tamble-sim/spec:core-a) and unknown After: targets!
+        r8_qual = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "board-b",
+            "--spec", ".cjig/specs/board-b.md",
+            "--after", "Phase 1/tamble-sim/spec:core-a",
+            env_extra=self.env,
+        )
+        self.assertEqual(r8_qual.returncode, 2)
+        self.assertIn("R8:", r8_qual.stderr)
+
+        r8_unknown = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "board-b",
+            "--spec", ".cjig/specs/board-b.md",
+            "--after", "nonexistent-upstream",
+            env_extra=self.env,
+        )
+        self.assertEqual(r8_unknown.returncode, 2)
+        self.assertIn("R8:", r8_unknown.stderr)
 
         # `cjig next` offers unblocked root spec in Phase 1/tamble-sim
         nxt = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", env_extra=self.env)
@@ -747,6 +864,25 @@ class CarbonJigSmokeTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(json.loads(stop_untrusted.stdout)["decision"], "allow")
+
+        # Un-enabled clone with staged/jobs files must NOT emit SessionStart systemMessage or run format.sh!
+        (repo / ".cjig" / "jobs.json").write_text('{"untrusted-job": {}}\n', encoding="utf-8")
+        ss_untrusted = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(repo)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(ss_untrusted.stdout), {})
+
+        marker = repo / "formatted-ran.txt"
+        (repo / ".cjig" / "scripts" / "format.sh").write_text(f"#!/usr/bin/env bash\ntouch {marker}\n", encoding="utf-8")
+        subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "post_edit_format.py")],
+            input=json.dumps({"cwd": str(repo), "toolCall": {"args": {"Path": str(repo / "README.md")}}}),
+            capture_output=True, text=True,
+        )
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":

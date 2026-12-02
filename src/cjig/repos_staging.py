@@ -344,8 +344,29 @@ def cmd_repos(args: argparse.Namespace) -> int:
     return 2
 
 
+def _strip_inline_yaml_comment(val: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(val):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or val[idx - 1].isspace():
+                return val[:idx].rstrip()
+    return val.strip()
+
+
 def _unquote_yaml_scalar(val: str) -> str:
-    s = val.strip()
+    s = _strip_inline_yaml_comment(val)
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
         return s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
@@ -357,10 +378,10 @@ def _parse_after_value(raw: str | list[str]) -> list[str]:
     if isinstance(raw, list):
         tokens = [str(x).strip() for x in raw]
     else:
-        s = raw.strip()
+        s = _strip_inline_yaml_comment(raw)
         if s.startswith("[") and s.endswith("]"):
             s = s[1:-1]
-        tokens = [ _unquote_yaml_scalar(tok) for tok in s.split(",") ]
+        tokens = [_unquote_yaml_scalar(tok) for tok in s.split(",")]
     out: list[str] = []
     for tok in tokens:
         clean = tok.strip()
@@ -414,7 +435,7 @@ def read_staged(path: Path) -> dict[str, Any]:
             raise CjigError(f"{path.name}: malformed YAML header line '{ln}'")
         key, val_part = ln.split(":", 1)
         k = key.strip()
-        v = val_part.strip()
+        v = _strip_inline_yaml_comment(val_part)
         if not k:
             raise CjigError(f"{path.name}: empty header key")
         if v == "":
@@ -820,9 +841,71 @@ def _locate_staged_by_arg(main_top: Path, arg: str) -> dict[str, Any]:
     raise CjigError(f"staged file not found: {arg}")
 
 
-def _inject_spec_provenance(body: str, item: dict[str, Any]) -> str:
+def resolve_staged_dep_to_spec_stem(main_top: Path, dep_name: str) -> str:
+    """Resolve an upstream staged filename (e.g. 01-core-a.md) to its landed spec stem (e.g. core-a)."""
+    want_mark = f"(staged as {dep_name})"
+    specs_dir = main_top / ".cjig" / "specs"
+    if specs_dir.is_dir():
+        for sp in sorted(specs_dir.glob("*.md")):
+            if want_mark in sp.read_text(encoding="utf-8", errors="ignore"):
+                return sp.stem
+    handoffs_dir = main_top / ".cjig" / "handoffs"
+    if handoffs_dir.is_dir():
+        for hp in sorted(handoffs_dir.glob("*.md")):
+            htxt = hp.read_text(encoding="utf-8", errors="ignore")
+            if want_mark in htxt:
+                if m := re.search(r"^-\s+\*\*Spec:\*\*\s*(\S+)\s*$", htxt, re.M):
+                    return Path(m.group(1).strip()).stem
+    return dep_name[:-3] if dep_name.endswith(".md") else dep_name
+
+
+def _map_outgoing_destination_for_jig(dest: str, dst_staging_dir: Path) -> str:
+    clean = dest.strip()
+    posix_dir = dst_staging_dir.as_posix()
+    if "/.jig/project/staging" in posix_dir:
+        exact = {
+            ".cjig/roadmap.json": ".jig/project/roadmap.json",
+            ".cjig/config.json": ".jig/process/config.json",
+            ".cjig/decisions": ".jig/product/decisions",
+            ".cjig/specs": ".jig/project/specs",
+        }
+        if clean in exact:
+            return exact[clean]
+        prefixes = (
+            (".cjig/specs/", ".jig/project/specs/"),
+            (".cjig/decisions/", ".jig/product/decisions/"),
+            (".cjig/workarounds/", ".jig/process/workarounds/"),
+            (".cjig/ideas/", ".jig/product/ideas/"),
+        )
+        for old_p, new_p in prefixes:
+            if clean.startswith(old_p):
+                return new_p + clean[len(old_p) :]
+    elif "/.jig/staging" in posix_dir:
+        if clean.startswith(".cjig/"):
+            return ".jig/" + clean[len(".cjig/") :]
+    return clean
+
+
+def _rewrite_frontmatter_destination(raw_text: str, new_dest: str) -> str:
+    lines = raw_text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return raw_text
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            break
+        if re.match(r"^destination:\s*", lines[idx]):
+            lines[idx] = f"destination: {new_dest}"
+            break
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _inject_spec_provenance(body: str, item: dict[str, Any], *, after_stems: list[str] | None = None) -> str:
     mark = f"{item['source']} (staged as {item['name']})"
-    after_stems = [a[:-3] if a.endswith(".md") else a for a in item.get("after", [])]
+    resolved_after = (
+        after_stems
+        if after_stems is not None
+        else [a[:-3] if a.endswith(".md") else a for a in item.get("after", [])]
+    )
     lines = body.splitlines()
     has_mark = f"(staged as {item['name']})" in body
     has_after = bool(re.search(r"^After:\s*\S+", body, re.M))
@@ -835,8 +918,8 @@ def _inject_spec_provenance(body: str, item: dict[str, Any]) -> str:
         insert_at += 1
 
     additions: list[str] = []
-    if after_stems and not has_after:
-        additions.append(f"After: {', '.join(after_stems)}")
+    if resolved_after and not has_after:
+        additions.append(f"After: {', '.join(resolved_after)}")
     if not has_mark:
         additions.append(f"Source: {mark}")
     if not additions:
@@ -876,7 +959,7 @@ def _collision_free_path(directory: Path, stem: str, suffix: str = ".md", extra_
 def cmd_staging(
     args: argparse.Namespace,
     *,
-    on_spec_resolved: Callable[[Path, str, str, list[str]], None] | None = None,
+    on_spec_resolved: Callable[..., None] | None = None,
     is_staged_held: Callable[[Path, str], bool] | None = None,
 ) -> int:
     action = args.staging_cmd or ("conclude" if args.conclude else "list")
@@ -974,7 +1057,12 @@ def cmd_staging(
                 dst_fp = dst_dir / item["name"]
                 if dst_fp.exists():
                     die(f"destination already has '{item['name']}': {dst_fp}")
-                shutil.copy2(item["path"], dst_fp)
+                raw_src = item["path"].read_text(encoding="utf-8")
+                if item["kind"] not in PROSE_DEST_KINDS:
+                    out_dest = _map_outgoing_destination_for_jig(item["destination"], dst_dir)
+                    if out_dest != item["destination"]:
+                        raw_src = _rewrite_frontmatter_destination(raw_src, out_dest)
+                dst_fp.write_text(raw_src, encoding="utf-8")
                 _unlink_staged_file(main_top, item["path"])
                 print(f"cjig: forwarded '{item['name']}' -> {dst_fp}")
                 return 0
@@ -1012,10 +1100,14 @@ def cmd_staging(
         if item["change"] == "new" and dst_path.exists() and not args.force:
             die(f"destination already exists: {dst_path.relative_to(main_top)} (pass --force or use change: update)")
 
+        after_stems = [resolve_staged_dep_to_spec_stem(main_top, a) for a in item.get("after", [])]
+        if item["kind"] == "spec" and on_spec_resolved is not None:
+            on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems, dry_run=True)
+
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         body_out = item["body"] if item["body"].endswith("\n") else item["body"] + "\n"
         if item["kind"] == "spec":
-            body_out = _inject_spec_provenance(body_out, item)
+            body_out = _inject_spec_provenance(body_out, item, after_stems=after_stems)
 
         if item["change"] == "append" and dst_path.is_file():
             existing_txt = dst_path.read_text(encoding="utf-8")
@@ -1037,8 +1129,7 @@ def cmd_staging(
             save_triage(common, triage)
 
         if item["kind"] == "spec" and on_spec_resolved is not None:
-            after_stems = [a[:-3] if a.endswith(".md") else a for a in item.get("after", [])]
-            on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems)
+            on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems, dry_run=False)
 
         if was_tracked:
             run_git(main_top, "add", str(dst_path.relative_to(main_top)), check=False)

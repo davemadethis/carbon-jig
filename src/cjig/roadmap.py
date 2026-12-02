@@ -601,27 +601,59 @@ def update_spec_scope_header(spec_path: Path, new_scope: str) -> None:
     spec_path.write_text("\n".join(merged).rstrip() + "\n", encoding="utf-8")
 
 
-def rewrite_held_staged_to_spec(main_top: Path, staged_name: str, spec_stem: str, after_stems: list[str]) -> None:
+def rewrite_held_staged_to_spec(
+    main_top: Path,
+    staged_name: str,
+    spec_stem: str,
+    after_stems: list[str],
+    *,
+    dry_run: bool = False,
+) -> None:
     """When `cjig staging resolve` turns a held staged:<file> into .cjig/specs/<stem>.md, update roadmap.json."""
     rm_fp = main_top / ".cjig" / "roadmap.json"
     if not rm_fp.is_file():
         return
     raw_doc, parsed = load_roadmap_from_disk(main_top, validate_docs=False)
     old_key = f"staged:{staged_name}"
+    old_file_stem = staged_name[:-3] if staged_name.endswith(".md") else staged_name
     new_key = f"spec:{spec_stem}"
     if old_key not in parsed["all_entries"]:
         return
 
     holder_scope = parsed["all_entries"][old_key]["holder"]
+    old_aliases = {
+        old_key,
+        staged_name,
+        old_file_stem,
+        f"{holder_scope}/{old_key}",
+        f"{holder_scope}/{staged_name}",
+        f"{holder_scope}/{old_file_stem}",
+    }
 
     def rewrite_after_list(alist: list[str]) -> list[str]:
         out: list[str] = []
         for a in alist:
-            if a in {old_key, staged_name}:
-                out.append(new_key)
-            else:
-                out.append(a)
+            mapped = new_key if a in old_aliases else a
+            if mapped not in out:
+                out.append(mapped)
         return out
+
+    def merge_resolved_after(existing_after: list[str]) -> list[str]:
+        merged: list[str] = []
+        for a in existing_after:
+            if a not in merged:
+                merged.append(a)
+        for st in after_stems:
+            cand = parsed["stem_to_entry"].get(st, st)
+            already = any(
+                x in {st, f"spec:{st}", f"staged:{st}.md", cand}
+                or x.endswith(f"/{st}")
+                or x.endswith(f"/spec:{st}")
+                for x in merged
+            )
+            if not already:
+                merged.append(cand)
+        return merged
 
     def rewrite_holds_list(hlist: list[Any]) -> list[Any]:
         new_h: list[Any] = []
@@ -629,10 +661,7 @@ def rewrite_held_staged_to_spec(main_top: Path, staged_name: str, spec_stem: str
             norm = normalize_entry_item(item)
             if norm["entry"] == old_key:
                 norm["entry"] = new_key
-                for st in after_stems:
-                    cand = parsed["stem_to_entry"].get(st, st)
-                    if cand not in norm["after"] and st not in norm["after"]:
-                        norm["after"].append(st)
+                norm["after"] = merge_resolved_after(norm["after"])
             else:
                 norm["after"] = rewrite_after_list(norm["after"])
             new_h.append(serialize_entry_item(norm))
@@ -654,15 +683,15 @@ def rewrite_held_staged_to_spec(main_top: Path, staged_name: str, spec_stem: str
             norm = normalize_entry_item(item)
             if norm["entry"] == old_key:
                 norm["entry"] = new_key
-                for st in after_stems:
-                    if st not in norm["after"]:
-                        norm["after"].append(st)
+                norm["after"] = merge_resolved_after(norm["after"])
             else:
                 norm["after"] = rewrite_after_list(norm["after"])
             new_np.append(serialize_entry_item(norm))
     raw_doc["no_phase"] = new_np
 
     validate_roadmap_doc(raw_doc)
+    if dry_run:
+        return
     write_json(rm_fp, raw_doc)
     spec_fp = main_top / ".cjig" / "specs" / f"{spec_stem}.md"
     update_spec_scope_header(spec_fp, holder_scope)
@@ -749,6 +778,14 @@ def unsatisfied_dependencies(
                 reasons.append(f"upstream scope '{fid}' is '{scope_state_map.get(fid)}', not 'done'")
             continue
 
+        # Normalize scope-qualified entry refs (<phase>/<scope>/<entry>, No phase/<scope>/<entry>, No phase/<entry>)
+        if "/" in dep and not dep.startswith(("staged:", "spec:")):
+            parts = dep.split("/")
+            if len(parts) == 3 and (not parsed or f"{parts[0]}/{parts[1]}" in scope_state_map):
+                dep = parts[2]
+            elif len(parts) == 2 and parts[0] == "No phase":
+                dep = parts[1]
+
         if dep.startswith("staged:"):
             sname = dep[len("staged:") :]
             reasons.append(f"upstream staged entry 'staged:{sname}' has not been resolved and merged")
@@ -763,6 +800,7 @@ def unsatisfied_dependencies(
             if mapped.startswith("staged:"):
                 reasons.append(f"upstream staged dependency '{mapped}' is not yet resolved and merged")
                 continue
+            clean_stem = mapped.split(":", 1)[1]
 
         if f"{clean_stem}.md" in staged_names:
             reasons.append(f"upstream staged file '{clean_stem}.md' is still in staging")
@@ -773,12 +811,14 @@ def unsatisfied_dependencies(
         if (main_top / ".cjig" / "specs" / f"{clean_stem}.md").is_file():
             reasons.append(f"upstream spec '{clean_stem}' is waiting on trunk (not yet opened and merged)")
             continue
-        # Check partial-only handoffs
         hdir = main_top / ".cjig" / "handoffs"
         if hdir.is_dir():
             partial_notes = list(hdir.glob(f"{clean_stem.replace('/', '-')}-*.md"))
             if partial_notes and clean_stem not in done_specs:
                 reasons.append(f"upstream '{clean_stem}' has only a partial handoff on trunk")
+                continue
+        if clean_stem not in done_specs:
+            reasons.append(f"upstream dependency '{raw_dep}' is not complete on trunk")
 
     return reasons
 
@@ -1213,6 +1253,23 @@ def roadmap_next_steps(main_top: Path, jobs: dict[str, Any]) -> list[str]:
     return hints
 
 
+def _migrate_inbound_staged_to_cjig(main_top: Path, fname: str) -> Path:
+    local_stg = main_top / ".cjig" / "staging" / fname
+    if local_stg.is_file():
+        return local_stg
+    for cand in (
+        main_top / ".jig" / "project" / "staging" / fname,
+        main_top / ".jig" / "staging" / fname,
+        feedback_dir() / fname,
+    ):
+        if cand.is_file():
+            local_stg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cand, local_stg)
+            cand.unlink(missing_ok=True)
+            return local_stg
+    return local_stg
+
+
 def _canonicalize_entry_arg(main_top: Path, raw_arg: str) -> tuple[str, list[str]]:
     """Normalize CLI entry argument into ('staged:<file.md>' | 'spec:<stem>', auto_after_list)."""
     s = raw_arg.strip()
@@ -1220,12 +1277,7 @@ def _canonicalize_entry_arg(main_top: Path, raw_arg: str) -> tuple[str, list[str
         fname = s[len("staged:") :] if s.startswith("staged:") else Path(s).name
         if not fname.endswith(".md"):
             fname = f"{fname}.md"
-        local_stg = main_top / ".cjig" / "staging" / fname
-        fb_cand = feedback_dir() / fname
-        if not local_stg.is_file() and fb_cand.is_file():
-            local_stg.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(fb_cand, local_stg)
-            fb_cand.unlink(missing_ok=True)
+        local_stg = _migrate_inbound_staged_to_cjig(main_top, fname)
         if not local_stg.is_file():
             raise CjigError(f"staged file not found: .cjig/staging/{fname}")
         rec = read_staged(local_stg)
@@ -1252,11 +1304,7 @@ def _sync_held_files_on_disk(main_top: Path, parsed: dict[str, Any]) -> None:
                 update_spec_scope_header(spec_fp, holder)
         elif ekey.startswith("staged:"):
             fname = ekey.split(":", 1)[1]
-            stg_fp = main_top / ".cjig" / "staging" / fname
-            if not stg_fp.is_file() and (feedback_dir() / fname).is_file():
-                stg_fp.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(feedback_dir() / fname, stg_fp)
-                (feedback_dir() / fname).unlink(missing_ok=True)
+            stg_fp = _migrate_inbound_staged_to_cjig(main_top, fname)
             if stg_fp.is_file():
                 run_git(main_top, "add", "-f", f".cjig/staging/{fname}", check=False)
 
@@ -1287,9 +1335,16 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
             _, old_parsed = load_roadmap_from_disk(main_top, validate_docs=False)
             dropped = set(old_parsed["all_scopes"]) - set(new_parsed["all_scopes"])
             for dsc in sorted(dropped):
-                for sp in (main_top / ".cjig" / "specs").glob("*.md"):
-                    if extract_spec_headers(sp.read_text(encoding="utf-8", errors="ignore"))["scope"] == dsc:
-                        die(f"cannot drop scope '{dsc}': still cited by .cjig/specs/{sp.name}")
+                specs_dir = main_top / ".cjig" / "specs"
+                if specs_dir.is_dir():
+                    for sp in sorted(specs_dir.glob("*.md")):
+                        if extract_spec_headers(sp.read_text(encoding="utf-8", errors="ignore"))["scope"] == dsc:
+                            die(f"cannot drop scope '{dsc}': still cited by .cjig/specs/{sp.name}")
+                hdir = main_top / ".cjig" / "handoffs"
+                if hdir.is_dir():
+                    for hp in sorted(hdir.glob("*.md")):
+                        if re.search(rf"^-\s+\*\*Scope:\*\*\s*{re.escape(dsc)}\s*$", hp.read_text(encoding="utf-8", errors="ignore"), re.M):
+                            die(f"cannot drop scope '{dsc}': still cited by .cjig/handoffs/{hp.name}")
         write_json(rm_fp, new_doc)
         _sync_held_files_on_disk(main_top, new_parsed)
         if src_fp == draft_fp:
@@ -1418,12 +1473,13 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
                             n["after"] = [new_ref if a in old_refs else a for a in n["after"]]
                             sc["holds"][idx] = serialize_entry_item(n)
 
-        for raw_ent in args.entries:
-            ekey, auto_after = _canonicalize_entry_arg(main_top, raw_ent)
+        canonical_batch = [_canonicalize_entry_arg(main_top, raw_ent) for raw_ent in args.entries]
+        known_entries = set(parsed["all_entries"]) | {ek for ek, _ in canonical_batch}
+        for ekey, auto_after in canonical_batch:
             prior_after = remove_existing_entry(ekey)
             merged_after: list[str] = []
             for a in [*prior_after, *auto_after, *(args.after or [])]:
-                clean_a = a[:-3] if a.endswith(".md") and f"staged:{a}" not in parsed["all_entries"] else a
+                clean_a = f"staged:{a}" if a.endswith(".md") and f"staged:{a}" in known_entries else (a[:-3] if a.endswith(".md") else a)
                 if clean_a and clean_a not in merged_after:
                     merged_after.append(clean_a)
             target_holds_list.append(serialize_entry_item({"entry": ekey, "after": merged_after, "note": ""}))

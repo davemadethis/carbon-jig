@@ -42,9 +42,9 @@ Bring `carbon-jig`'s roadmap and staging-to-roadmap pipeline up to parity with o
 - `src/cjig/core.py`, `src/cjig/repos_staging.py`, `src/cjig/roadmap.py`, `src/cjig/rules_engine.py`, `src/cjig/workflow.py`
 - `scripts/build_cjig.py`
 - `plugin/templates/cjig/cjig.py`, `.cjig/cjig.py`
-- `plugin/templates/cjig/templates/spec.md`, `.cjig/templates/spec.md`, `plugin/templates/cjig/rules/rules-workflow.md`, `.cjig/rules/rules-workflow.md`, `plugin/templates/cjig/rules/rules-docs.md`, `.cjig/rules/rules-docs.md`, `plugin/templates/AGENTS.md`
+- `plugin/templates/cjig/templates/spec.md`, `.cjig/templates/spec.md`, `plugin/templates/cjig/rules/rules-workflow.md`, `.cjig/rules/rules-workflow.md`, `plugin/templates/cjig/rules/rules-docs.md`, `.cjig/rules/rules-docs.md`
 - `plugin/skills/cjig-hub/SKILL.md`, `plugin/skills/cjig-init/SKILL.md`, `plugin/skills/cjig-stage/SKILL.md`
-- `docs/engine.md`, `docs/plugin.md`
+- `docs/engine.md`, `docs/plugin.md`, `README.md`
 - `tests/smoke.py`
 
 ## Alternatives considered

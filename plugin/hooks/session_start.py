@@ -109,6 +109,9 @@ def main() -> int:
             capture_output=True, text=True, check=True,
         )
         common = Path(common_p.stdout.strip()).resolve()
+        if not (common / "cjig" / "enabled").is_file():
+            print("{}")
+            return 0
         main_top = common.parent.resolve()
         branch = subprocess.run(["git", "-C", str(top), "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
         jobs_fp = main_top / ".cjig" / "jobs.json"

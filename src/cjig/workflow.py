@@ -648,24 +648,36 @@ def _preserve_spec_meta_on_handoff(spec_fp: Path, note_fp: Path) -> None:
     nlines = ntxt.splitlines()
     has_scope = any(ln.startswith("- **Scope:**") for ln in nlines)
     has_source = any(ln.startswith("- **Source:**") for ln in nlines)
+    updated_lines: list[str] = []
+    changed = False
+    for ln in nlines:
+        if hdrs["scope"] and ln.startswith("- **Scope:**"):
+            want_ln = f"- **Scope:** {hdrs['scope']}"
+            if ln != want_ln:
+                changed = True
+            updated_lines.append(want_ln)
+        else:
+            updated_lines.append(ln)
     extra: list[str] = []
     if hdrs["scope"] and not has_scope:
         extra.append(f"- **Scope:** {hdrs['scope']}")
     if hdrs["sources"] and not has_source:
         for src_ln in hdrs["sources"]:
             extra.append(f"- **Source:** {src_ln}")
-    if not extra:
+    if not extra and not changed:
         return
-    out: list[str] = []
-    inserted = False
-    for ln in nlines:
-        out.append(ln)
-        if not inserted and ln.startswith("- **Spec:**"):
-            out.extend(extra)
-            inserted = True
-    if not inserted:
-        out = [*extra, *out]
-    note_fp.write_text("\n".join(out).rstrip() + "\n", encoding="utf-8")
+    if extra:
+        out: list[str] = []
+        inserted = False
+        for ln in updated_lines:
+            out.append(ln)
+            if not inserted and ln.startswith("- **Spec:**"):
+                out.extend(extra)
+                inserted = True
+        if not inserted:
+            out = [*extra, *updated_lines]
+        updated_lines = out
+    note_fp.write_text("\n".join(updated_lines).rstrip() + "\n", encoding="utf-8")
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:

@@ -45,7 +45,7 @@ Relocate `carbon-jig` job worktrees and temporary `_gate-<job>` checkouts outsid
 ## Touches
 
 - `src/cjig/core.py`, `src/cjig/code_test_lint.py`, `src/cjig/workflow.py`
-- `plugin/templates/cjig/cjig.py`, `.cjig/cjig.py`, `.cjig/worktrees/.gitignore`
+- `plugin/templates/cjig/cjig.py`, `.cjig/cjig.py`, `.cjig/worktrees/.gitignore`, `plugin/templates/cjig/worktrees/.gitignore`
 - `plugin/templates/cjig/rules/rules-workflow.md`, `.cjig/rules/rules-workflow.md`, `docs/engine.md`
 - `plugin/hooks/session_start.py`
 - `tests/smoke.py`

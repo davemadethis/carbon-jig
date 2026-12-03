@@ -19,9 +19,11 @@ changelog, or repo workflow guide. Keep sections in this order (`.cjig/templates
 
 ## Boundaries and homes
 
-- **Product vs. project and process (`D1`).** Pages and decision records never cite root
+- **Product vs. project and process (`D1`, `STAGED_CITE`).** Pages and decision records never cite root
   instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`) or project state
-  (`.cjig/specs/`, `.cjig/handoffs/`, `.cjig/roadmap.json`).
+  (`.cjig/specs/`, `.cjig/handoffs/`, `.cjig/roadmap.json`), and committed pages/specs never cite
+  transient `.cjig/staging/<file>.md` paths (`STAGED_CITE`). When a job renames a `docs/` page,
+  `cjig merge` automatically retargets matching `touches` entries in `.cjig/roadmap.json`.
 - **Unique headings (`D2`).** Each heading on a `docs/` page is unique so `docs/x.md § Heading`
   addresses are unambiguous.
 - **One home per document:** always-loaded rules in `AGENTS.md` (`≤40` lines); system truth in

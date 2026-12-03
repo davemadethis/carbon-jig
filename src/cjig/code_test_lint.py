@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from .core import flatten_systems, matches_any
+from .core import flatten_systems, matches_any, worktrees_root
 
 IMPURE_PY_MODULES = {
     "socket", "ssl", "http", "urllib", "subprocess", "sqlite3",
@@ -275,3 +276,53 @@ def detect_t4_assertion_shrink(root: Path, base_ref: str) -> list[str]:
                 added_skips += 1
     flush()
     return flags
+
+
+def _parse_jsonc_lenient(raw: str) -> dict[str, Any] | None:
+    stripped = re.sub(r"//[^\n]*|/\*[\s\S]*?\*/", "", raw)
+    stripped = re.sub(r",\s*([}\]])", r"\1", stripped)
+    try:
+        val = json.loads(stripped)
+        return val if isinstance(val, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def check_worktree_globber_hazards(root: Path, config: dict[str, Any] | None = None) -> list[str]:
+    """Warn if tsconfig/vitest/jest/eslint configs may traverse .cjig/worktrees/<job>/."""
+    wt_root = worktrees_root(root, config)
+    try:
+        wt_rel = wt_root.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return []
+    wt_top_dir = wt_rel.split("/", 1)[0]
+
+    warnings: list[str] = []
+    wt_resolved = wt_root.resolve()
+    for path, rel in _iter_repo_files(root):
+        if not wt_resolved.is_relative_to(path.parent.resolve()):
+            continue
+        name = path.name
+        if re.match(r"^tsconfig(?:\.[^/]+)?\.json$", name):
+            doc = _parse_jsonc_lenient(path.read_text(encoding="utf-8", errors="ignore"))
+            if doc is None:
+                continue
+            if isinstance(doc.get("files"), list) and "include" not in doc:
+                continue
+            excludes = [str(x) for x in doc.get("exclude", []) if isinstance(x, str)]
+            has_exclude = any(
+                ex.rstrip("/") in {wt_top_dir, wt_rel, f"**/{wt_top_dir}"}
+                or ex in {f"{wt_top_dir}/**", f"{wt_rel}/**", f"**/{wt_top_dir}/**"}
+                for ex in excludes
+            )
+            if not has_exclude:
+                warnings.append(
+                    f"warning: '{rel}' lacks '{wt_top_dir}' in \"exclude\" (open worktrees in {wt_rel}/ may be traversed by tsc)"
+                )
+        elif re.match(r"^(?:vitest|jest|eslint)\.config\.[A-Za-z0-9]+$", name):
+            txt = path.read_text(encoding="utf-8", errors="ignore")
+            if wt_top_dir not in txt and wt_rel not in txt:
+                warnings.append(
+                    f"warning: '{rel}' lacks '{wt_top_dir}' ignore pattern (open worktrees in {wt_rel}/ may be traversed)"
+                )
+    return warnings

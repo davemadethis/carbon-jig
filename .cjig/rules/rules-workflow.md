@@ -2,12 +2,13 @@
 
 ## Nodes and roles
 
-- **Hubnode** (owner's session on trunk): drafts specs from conversation, opens jobs (`cjig open`),
-  grants shared paths (`cjig share`), runs `cjig gate`, merges (`cjig merge` on owner's word), and
-  cuts releases.
-- **Subnode** (isolated session or subagent): works in `.git/cjig/worktrees/<job>` as **worker**,
-  runs a fresh-context **reviewer** (`cjig brief review <job>`), or runs **investigator** on bugs.
-  Working solo with no open jobs uses the same review $\rightarrow$ handoff $\rightarrow$ gate discipline on a branch.
+- **Hubnode** (owner's session on trunk): drafts specs from conversation, manages `.cjig/roadmap.json`
+  and `.cjig/staging/`, opens jobs (`cjig open`), grants shared paths (`cjig share`), runs `cjig gate`,
+  merges (`cjig merge` on owner's word), and cuts releases.
+- **Subnode** (isolated session or subagent): works in `.cjig/worktrees/<job>` (gitignored outside
+  `.git/`, overridable via `worktrees_dir` in `config.json` or `cjig open --worktree <path>`) as
+  **worker**, runs a fresh-context **reviewer** (`cjig brief review <job>`), or runs **investigator**
+  on bugs. Working solo with no open jobs uses the same review $\rightarrow$ handoff $\rightarrow$ gate discipline on a branch.
 
 ## Content-addressed reviews, strikes and handoffs
 
@@ -25,8 +26,27 @@ Reviews and check runs bind to **content hashes**, not brittle commit SHAs alone
   - One should-fix round per handoff takes at most as many optionals as should-fixes (`O <= S`);
     un-taken items go into `.cjig/deferred/<job>.md` for release retro.
 - **Note-only handoff commits:** `cjig handoff` refuses dirty code/doc files so the handoff commit
-  records only `.cjig/handoffs/<job>-<date>.md` (plus `.cjig/deferred/<job>.md`), answering fold-in
-  for every touched system page and any `T4` assertion-shrink flags.
+  records only `.cjig/handoffs/<job>-<date>.md` (plus `.cjig/deferred/<job>.md`), preserving
+  `Scope:` and `Source:` from the spec and answering fold-in for touched system pages and `T4` flags.
+
+## Roadmaps, staging, shared `repos.json` and tool feedback
+
+- **Shared registry (`cjig repos`):** reads and writes `~/.config/jig/repos.json` (`$JIG_CONFIG`)
+  non-destructively across `carbon-jig` and original `jig`, computing `kind` live and refusing
+  punctuation near-misses (`MyApp` vs. `my-app`).
+- **Bidirectional staging (`cjig staging`):** validates all 8 `KINDS` (`spec`, `doc`, `decisions`,
+  `user-story`, `feature-request`, `feedback`, `roadmap`, `pin-bump`), orders batches by `after:`,
+  routes across `.cjig/staging/`, `.jig/project/staging/`, and `.jig/staging/`, and maps incoming
+  `.jig/...` destinations onto `.cjig/...` paths on `resolve`.
+- **Owner-triggered feedback (`cjig-feedback` / `cjig-fix`):** when a session hits a defect in `cjig`,
+  it states what broke and stops — never editing `.cjig/cjig.py` or `.cjig/rules/`. On owner request,
+  `cjig-feedback` investigates and files `feedback-<repo>-<date>-<slug>.md` to `carbon-jig` (or
+  `~/.config/jig/feedback/` when unregistered) without touching the reporting repo's git tree.
+- **Roadmap & intra-scope DAGs (`cjig roadmap`):** phases follow `Prototype` (Greek) $\le$ `Pilot` $\le$
+  `Production` order; `no_phase` supports both loose entries and named **unphased scopes**
+  (`No phase/<scope>`, promotable via `cjig roadmap place <scope> <phase>`). Held entries
+  (`staged:<file>` or `spec:<name>`) support intra-scope `after` DAGs (parallel roots + joins) and stay
+  two-way synced with each spec's `Scope:` line.
 
 ## Pre-commit and board rules (run from trunk's `.cjig/cjig.py`)
 
@@ -38,7 +58,12 @@ Reviews and check runs bind to **content hashes**, not brittle commit SHAs alone
 - **R6** Scarce counters (`reserve` in `config.json`, optional `"unique": true`) require reservation.
 - **R7** `WORKAROUND:` comments in code and `.cjig/workarounds/?-<slug>.md` records come and go in
   the same commit (`[seen]`/`[assumed]`).
-- **R8** Jobs listed in `after` must merge before `cjig gate`.
+- **R8** Upstream `after` dependencies (open jobs, unopened waiting specs, staged entries, scopes, and
+  phases) must merge on trunk before `cjig open` or `cjig gate`.
+- **Roadmap & staging hooks:** `.cjig/roadmap.json` rejects duplicate JSON keys, unknown fields, bad
+  `touches` pages, dropped scopes still cited in `specs/` or `handoffs/`, self-waits, and dependency
+  rings; `STAGED_CITE` forbids committed `docs/` or `specs/` citing `.cjig/staging/<file>.md`, and
+  tracked files in `.cjig/staging/` must be held in `roadmap.json`.
 - **D3 / D4** Trunk decision records (`.cjig/decisions/NNNN-*.md`) change only on `- **Status:**`;
   released `CHANGELOG.md` headings are frozen (`[YANKED]` aside). Pending `?-*.md` records are
   numbered automatically at `cjig merge`.

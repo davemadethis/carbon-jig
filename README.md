@@ -12,7 +12,7 @@ Built natively as an **Antigravity plugin** (`~/.gemini/config/plugins/carbon-ji
 ./install.sh
 ```
 
-Once installed, Antigravity automatically loads Carbon Jig's lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`), 6 workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`), and 5 firmware/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`).
+Once installed, Antigravity automatically loads Carbon Jig's lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`), 10 workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`, `cjig-feedback`, `cjig-fix`, `cjig-repos`, `cjig-stage`), and 5 firmware/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`).
 
 ## Quick Start in Any Repo
 
@@ -32,7 +32,7 @@ python3 ~/.gemini/config/plugins/carbon-jig/templates/cjig/cjig.py init --archet
 
 ## Working on `carbon-jig`
 
-- `src/cjig/` — Modular Python source (`core.py`, `rules_engine.py`, `code_test_lint.py`, `workflow.py`).
+- `src/cjig/` — Modular Python source (`core.py`, `repos_staging.py`, `roadmap.py`, `rules_engine.py`, `code_test_lint.py`, `workflow.py`).
 - `python3 scripts/build_cjig.py` — Compiles `src/cjig/` into `plugin/templates/cjig/cjig.py` and `.cjig/cjig.py`.
 - `python3 .cjig/cjig.py check --full` — Verifies bundle freshness, `cjig lint`, plugin manifest/hook schemas, and runs `tests/smoke.py` end to end in throwaway git repositories.
 - `docs/` — System pages (`docs/engine.md`, `docs/plugin.md`).

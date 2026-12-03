@@ -1,4 +1,4 @@
-"""Core git, path, hashing, and board state utilities for carbon-jig (cjig)."""
+"""Core git, path, worktree resolution, hashing, and board state utilities for carbon-jig (cjig)."""
 from __future__ import annotations
 
 import fnmatch
@@ -21,6 +21,22 @@ class CjigError(Exception):
 def die(msg: str, code: int = 2) -> None:
     print(f"cjig: {msg}", file=sys.stderr)
     sys.exit(code)
+
+
+def loads_strict_json(raw: str, label: str = "JSON") -> Any:
+    """Parse JSON while rejecting duplicate object keys at any nesting depth."""
+    def check_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise CjigError(f"{label}: duplicate JSON key '{k}'")
+            out[k] = v
+        return out
+
+    try:
+        return json.loads(raw, object_pairs_hook=check_pairs)
+    except json.JSONDecodeError as exc:
+        raise CjigError(f"{label}: invalid JSON: {exc}") from exc
 
 
 def run_git(repo: Path, *args: str, check: bool = False, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -54,6 +70,106 @@ def find_git_roots(cwd: Path | None = None) -> tuple[Path, Path, Path]:
     common = Path(p_common.stdout.strip()).resolve()
     main_top = common.parent.resolve()
     return top, main_top, common
+
+
+def file_safe_job_name(name: str) -> str:
+    return name.strip().replace("/", "-")
+
+
+def validate_job_name_for_open(name: str, open_jobs: dict[str, Any]) -> None:
+    clean = name.strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        raise CjigError(f"invalid job name '{name}'")
+    safe = file_safe_job_name(clean)
+    if clean.startswith(("_gate-", "gate-")) or safe.startswith(("_gate-", "gate-")):
+        raise CjigError(
+            f"invalid job name '{name}': '_gate-' and 'gate-' prefixes are reserved for gate scratch checkouts"
+        )
+    for other in open_jobs:
+        if other != clean and file_safe_job_name(other) == safe:
+            raise CjigError(
+                f"cannot open '{name}': safe stem '{safe}' collides with already-open job '{other}'"
+            )
+
+
+def worktrees_root(main_top: Path, config: dict[str, Any] | None = None) -> Path:
+    raw = str((config or {}).get("worktrees_dir", "") or ".cjig/worktrees").strip()
+    cand = Path(raw).expanduser()
+    return cand.resolve() if cand.is_absolute() else (main_top / cand).resolve()
+
+
+def ensure_worktrees_gitignore(wt_root: Path, main_top: Path, *, tracked_init: bool = False) -> None:
+    wt_root.mkdir(parents=True, exist_ok=True)
+    try:
+        rel_root = wt_root.resolve().relative_to(main_top.resolve())
+    except ValueError:
+        return
+    gi = wt_root / ".gitignore"
+    if tracked_init:
+        gi.write_text("*\n!.gitignore\n", encoding="utf-8")
+        return
+    if not gi.exists():
+        gi_rel = (rel_root / ".gitignore").as_posix()
+        is_tracked = run_git(main_top, "ls-files", "--error-unmatch", gi_rel).returncode == 0
+        gi.write_text("*\n!.gitignore\n" if is_tracked else "*\n", encoding="utf-8")
+
+
+def git_worktree_for_branch(main_top: Path, branch: str) -> Path | None:
+    proc = run_git(main_top, "worktree", "list", "--porcelain")
+    if proc.returncode != 0:
+        return None
+    cur_wt: Path | None = None
+    want_ref = f"refs/heads/{branch}"
+    for ln in proc.stdout.splitlines():
+        if ln.startswith("worktree "):
+            cur_wt = Path(ln[len("worktree "):].strip()).resolve()
+        elif ln.startswith("branch ") and cur_wt is not None:
+            ref = ln[len("branch "):].strip()
+            if ref == want_ref and cur_wt != main_top.resolve() and cur_wt.is_dir():
+                return cur_wt
+        elif not ln.strip():
+            cur_wt = None
+    return None
+
+
+def job_worktree_path(
+    main_top: Path,
+    common: Path,
+    job: str,
+    jobs: dict[str, Any] | None = None,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Resolve an open job's worktree outside .git/ with jobs.json, git worktree list, and legacy fallback."""
+    jcfg = (jobs or {}).get(job)
+    jdict = jcfg if isinstance(jcfg, dict) else {}
+    branch = str(jdict.get("branch", job))
+    explicit_raw = jdict.get("worktree")
+    explicit_wt: Path | None = None
+    if explicit_raw:
+        ep = Path(str(explicit_raw)).expanduser()
+        explicit_wt = ep.resolve() if ep.is_absolute() else (main_top / ep).resolve()
+        if explicit_wt.is_dir():
+            return explicit_wt
+
+    listed = git_worktree_for_branch(main_top, branch)
+    if listed is not None:
+        return listed
+
+    default_wt = worktrees_root(main_top, config) / file_safe_job_name(job)
+    if default_wt.is_dir():
+        return default_wt
+
+    legacy_wt = common / "cjig" / "worktrees" / job
+    if legacy_wt.is_dir():
+        return legacy_wt
+
+    return explicit_wt or default_wt
+
+
+def gate_worktree_path(main_top: Path, config: dict[str, Any] | None, job: str) -> Path:
+    wt_root = worktrees_root(main_top, config)
+    ensure_worktrees_gitignore(wt_root, main_top, tracked_init=False)
+    return wt_root / f"_gate-{file_safe_job_name(job)}"
 
 
 def current_branch(repo: Path) -> str:
@@ -138,8 +254,7 @@ def is_paperwork_or_doc_path(rel_posix: str, systems_doc: dict[str, Any]) -> boo
         ".cjig/ideas/",
         ".cjig/staging/",
         "docs/",
-    )) or rel_posix in {"CHANGELOG.md", "README.md", ".cjig/process.md"}:
-        # Ensure no system claims this file as executable code
+    )) or rel_posix in {"CHANGELOG.md", "README.md", ".cjig/process.md", ".cjig/roadmap.json"}:
         for cfg in flatten_systems(systems_doc).values():
             if matches_any(rel_posix, cfg.get("code", [])):
                 return False
@@ -148,12 +263,7 @@ def is_paperwork_or_doc_path(rel_posix: str, systems_doc: dict[str, Any]) -> boo
 
 
 def compute_code_hunk_hash(repo: Path, base_ref: str, systems_doc: dict[str, Any]) -> str:
-    """Content hash of all non-paperwork changes between base_ref and HEAD.
-
-    Reviews and gate checks bind to this hash rather than raw commit SHAs so
-    handoff notes, deferred ledgers, doc edits, and clean trunk catch-ups never
-    force redundant re-reviews or full re-checks.
-    """
+    """Content hash of all non-paperwork changes between base_ref and HEAD."""
     mb = run_git(repo, "merge-base", base_ref, "HEAD")
     base = mb.stdout.strip() if mb.returncode == 0 else base_ref
     names_proc = run_git(repo, "diff", "--name-only", base, "HEAD")
@@ -165,7 +275,6 @@ def compute_code_hunk_hash(repo: Path, base_ref: str, systems_doc: dict[str, Any
     h = hashlib.sha256()
     for rel in sorted(code_paths):
         p = run_git(repo, "diff", "--no-ext-diff", "--unified=0", base, "HEAD", "--", rel)
-        # Strip volatile commit/index header lines so identical hunks hash identically across rebases/merges
         stable_lines = [
             ln for ln in p.stdout.splitlines()
             if not ln.startswith(("index ", "@@ "))

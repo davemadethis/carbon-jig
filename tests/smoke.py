@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_DIR = REPO_ROOT / "plugin" / "templates"
 CJIG_BIN = TEMPLATE_DIR / "cjig" / "cjig.py"
 HOOKS_DIR = REPO_ROOT / "plugin" / "hooks"
+MCP_SERVER_BIN = REPO_ROOT / "plugin" / "mcp" / "cjig_ui_server.py"
 ELF_KSF_BIN = TEMPLATE_DIR / "cjig" / "scripts" / "elf_ksf_check.py"
 
 
@@ -68,6 +69,7 @@ class CarbonJigSmokeTests(unittest.TestCase):
         r = run_cmd(repo, sys.executable, str(CJIG_BIN), "init", "--archetype", "software", env_extra=self.env)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+        (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
         (repo / "src" / "calc").mkdir(parents=True)
         (repo / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42\n\ndef add(a: int, b: int) -> int:\n    return a + b\n",
@@ -883,6 +885,340 @@ class CarbonJigSmokeTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertFalse(marker.exists())
+
+    def test_mcp_decision_ui_server_and_state_machine(self) -> None:
+        data_dir = self.tmp_root / "mcp-ui-data"
+        proc = subprocess.Popen(
+            [sys.executable, str(MCP_SERVER_BIN), f"--data_dir={data_dir}"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        req_seq = 0
+
+        def rpc_jsonl(method: str, params: dict | None = None) -> dict:
+            nonlocal req_seq
+            req_seq += 1
+            payload = {"jsonrpc": "2.0", "id": req_seq, "method": method, "params": params or {}}
+            proc.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            self.assertTrue(line, "unexpected EOF from cjig_ui_server")
+            return json.loads(line.decode("utf-8"))
+
+        def rpc_framed(method: str, params: dict | None = None) -> dict:
+            nonlocal req_seq
+            req_seq += 1
+            body = json.dumps({"jsonrpc": "2.0", "id": req_seq, "method": method, "params": params or {}}).encode("utf-8")
+            proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+            proc.stdin.flush()
+            hdr = proc.stdout.readline()
+            self.assertTrue(hdr.lower().startswith(b"content-length:"))
+            length = int(hdr.split(b":", 1)[1].strip())
+            sep = proc.stdout.readline()
+            self.assertEqual(sep, b"\r\n")
+            raw = proc.stdout.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        try:
+            # 1. Handshake (Content-Length framing + JSONL notification + tools/resources discovery)
+            init_resp = rpc_framed("initialize", {"protocolVersion": "2025-03-26"})
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "carbon-jig-ui")
+            proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+            tools_resp = rpc_jsonl("tools/list")
+            tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
+            self.assertEqual(
+                set(tools_by_name.keys()),
+                {"present_decisions", "open_decisions_pane", "save_decision_draft", "submit_decisions"},
+            )
+            self.assertEqual(tools_by_name["present_decisions"]["_meta"]["ui"]["resourceUri"], "ui://cjig/decision-panel.html")
+            self.assertEqual(tools_by_name["present_decisions"]["_meta"]["ui"]["visibility"], ["model", "app"])
+            self.assertEqual(tools_by_name["save_decision_draft"]["_meta"]["ui"]["visibility"], ["app"])
+            self.assertEqual(tools_by_name["submit_decisions"]["_meta"]["ui"]["visibility"], ["app"])
+
+            res_read = rpc_jsonl("resources/read", {"uri": "ui://cjig/decision-panel.html"})
+            res_item = res_read["result"]["contents"][0]
+            self.assertEqual(res_item["mimeType"], "text/html;profile=mcp-app")
+            for token in ("ui/initialize", "ui/notifications/initialized", "ui/message", "Elaborate", "Hold", "Other"):
+                self.assertIn(token, res_item["text"])
+
+            bad_uri = rpc_jsonl("resources/read", {"uri": "ui://cjig/unknown.html"})
+            self.assertEqual(bad_uri["error"]["code"], -32602)
+
+            # 2. Refused cases before any deck state exists
+            empty_err = rpc_jsonl("tools/call", {"name": "present_decisions", "arguments": {"deck_id": "demo", "items": []}})
+            self.assertTrue(empty_err["result"]["isError"])
+
+            dup_err = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "present_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "items": [
+                            {"id": "dup-id", "title": "First", "options": [{"label": "Yes"}]},
+                            {"id": "dup-id", "title": "Second", "options": [{"label": "No"}]},
+                        ],
+                    },
+                },
+            )
+            self.assertTrue(dup_err["result"]["isError"])
+            self.assertIn("duplicate item id", dup_err["result"]["content"][0]["text"])
+
+            # 3. Passing multi-turn flow: Turn 1 presents 4 items (option, other, elaborate, hold)
+            t1_present = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "present_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "title": "Release Plan",
+                        "items": [
+                            {
+                                "id": "item-opt",
+                                "title": "Merge target",
+                                "options": [
+                                    {"id": "merge-main", "label": "Merge to main", "recommended": True},
+                                    {"id": "stay-branch", "label": "Keep on branch"},
+                                ],
+                            },
+                            {
+                                "id": "item-other",
+                                "title": "Version tag",
+                                "options": [{"id": "v1-0-2", "label": "v1.0.2"}],
+                            },
+                            {
+                                "id": "item-elab",
+                                "title": "Storage backend",
+                                "options": [
+                                    {"id": "json", "label": "Atomic JSON"},
+                                    {"id": "sqlite", "label": "SQLite"},
+                                ],
+                            },
+                            {
+                                "id": "item-hold",
+                                "title": "Telemetry export",
+                                "options": [
+                                    {"id": "off", "label": "Disabled"},
+                                    {"id": "opt-in", "label": "Opt-in local"},
+                                ],
+                            },
+                        ],
+                    },
+                },
+            )
+            self.assertFalse(t1_present["result"].get("isError", False))
+            t1_sc = t1_present["result"]["structuredContent"]
+            t1_panel_id = t1_sc["panelId"]
+            self.assertEqual(len(t1_sc["items"]), 4)
+            self.assertEqual(len(t1_sc["heldItems"]), 0)
+            for it in t1_sc["items"]:
+                self.assertEqual(it["metaActions"], ["elaborate", "hold", "other"])
+
+            # Draft save + side-pane reopen preserves draft
+            draft_payload = {
+                "item-opt": {"mode": "option", "selected": ["merge-main"], "otherText": "", "elaborateNote": ""},
+                "item-other": {"mode": "other", "selected": [], "otherText": "Tag v1.0.2-rc1 first", "elaborateNote": ""},
+                "item-elab": {"mode": "elaborate", "selected": [], "otherText": "", "elaborateNote": "Locking contention"},
+                "item-hold": {"mode": "hold", "selected": [], "otherText": "", "elaborateNote": ""},
+            }
+            save_res = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "save_decision_draft",
+                    "arguments": {"deck_id": "demo", "panel_id": t1_panel_id, "draft": draft_payload},
+                },
+            )
+            self.assertTrue(save_res["result"]["structuredContent"]["ok"])
+            pane_res = rpc_jsonl("tools/call", {"name": "open_decisions_pane", "arguments": {"deck_id": "demo"}})
+            self.assertEqual(pane_res["result"]["structuredContent"]["draft"]["item-other"]["otherText"], "Tag v1.0.2-rc1 first")
+
+            # Refused submit cases on Turn 1 (missing item, empty Other text, unselected mode, unknown option ID)
+            missing_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t1_panel_id,
+                        "decisions": {"item-opt": draft_payload["item-opt"]},
+                    },
+                },
+            )
+            self.assertTrue(missing_sub["result"]["isError"])
+
+            empty_other_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t1_panel_id,
+                        "decisions": {
+                            **draft_payload,
+                            "item-other": {"mode": "other", "selected": [], "otherText": "   ", "elaborateNote": ""},
+                        },
+                    },
+                },
+            )
+            self.assertTrue(empty_other_sub["result"]["isError"])
+
+            unselected_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t1_panel_id,
+                        "decisions": {
+                            **draft_payload,
+                            "item-hold": {"mode": "", "selected": [], "otherText": "", "elaborateNote": ""},
+                        },
+                    },
+                },
+            )
+            self.assertTrue(unselected_sub["result"]["isError"])
+
+            bad_opt_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t1_panel_id,
+                        "decisions": {
+                            **draft_payload,
+                            "item-opt": {"mode": "option", "selected": ["nonexistent-opt"], "otherText": "", "elaborateNote": ""},
+                        },
+                    },
+                },
+            )
+            self.assertTrue(bad_opt_sub["result"]["isError"])
+
+            # Valid Turn 1 submission
+            t1_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {"deck_id": "demo", "panel_id": t1_panel_id, "decisions": draft_payload},
+                },
+            )
+            self.assertFalse(t1_sub["result"].get("isError", False))
+            t1_msg = t1_sub["result"]["structuredContent"]["messageText"]
+            self.assertEqual(t1_sub["result"]["structuredContent"]["counts"], {"answered": 2, "elaborate": 1, "held": 1})
+            self.assertIn("### Answered", t1_msg)
+            self.assertIn("[item-opt] Merge target:** Merge to main", t1_msg)
+            self.assertIn("[item-other] Version tag** *(Other)*: Tag v1.0.2-rc1 first", t1_msg)
+            self.assertIn("### Elaborate Next Turn", t1_msg)
+            self.assertIn("[item-elab] Storage backend** — focus: Locking contention", t1_msg)
+            self.assertIn("### Held Items", t1_msg)
+            self.assertIn("[item-hold] Telemetry export**", t1_msg)
+
+            # 4. Turn 2: model omits answered items & omits held_items arg -> server auto-merges held item & marks elaboration!
+            t2_present = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "present_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "title": "Release Plan (Round 2)",
+                        "items": [
+                            {
+                                "id": "item-elab",
+                                "title": "Storage backend",
+                                "context": "Atomic os.replace on a <4KB JSON deck avoids SQLite WAL lock files across worktrees.",
+                                "options": [
+                                    {"id": "json", "label": "Atomic JSON", "recommended": True},
+                                    {"id": "sqlite", "label": "SQLite"},
+                                ],
+                            }
+                        ],
+                    },
+                },
+            )
+            self.assertFalse(t2_present["result"].get("isError", False))
+            t2_sc = t2_present["result"]["structuredContent"]
+            self.assertEqual([i["id"] for i in t2_sc["items"]], ["item-elab"])
+            self.assertEqual([h["id"] for h in t2_sc["heldItems"]], ["item-hold"])
+            elab_item = t2_sc["items"][0]
+            held_item = t2_sc["heldItems"][0]
+            self.assertTrue(elab_item["elaborated"])
+            self.assertEqual(elab_item["elaborationRound"], 1)
+            self.assertIn("Atomic os.replace", elab_item["context"])
+            self.assertEqual(elab_item["metaActions"], ["elaborate", "hold", "other"])
+            self.assertTrue(held_item["held"])
+            self.assertEqual(held_item["metaActions"], ["elaborate", "hold", "other"])
+            self.assertEqual(t2_sc["draft"]["item-hold"]["mode"], "hold")
+
+            # Re-elaborate an already-elaborated item on Turn 2, then verify round increments to 2 on Turn 3
+            t2_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t2_sc["panelId"],
+                        "decisions": {
+                            "item-elab": {"mode": "elaborate", "selected": [], "otherText": "", "elaborateNote": "Crash recovery"},
+                            "item-hold": {"mode": "hold", "selected": [], "otherText": "", "elaborateNote": ""},
+                        },
+                    },
+                },
+            )
+            self.assertFalse(t2_sub["result"].get("isError", False))
+
+            t3_present = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "present_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "items": [
+                            {
+                                "id": "item-elab",
+                                "title": "Storage backend",
+                                "context": "POSIX os.replace is atomic on the same filesystem, leaving prior decks.json intact on crash.",
+                                "options": [{"id": "json", "label": "Atomic JSON"}, {"id": "sqlite", "label": "SQLite"}],
+                            }
+                        ],
+                    },
+                },
+            )
+            t3_sc = t3_present["result"]["structuredContent"]
+            self.assertEqual(t3_sc["items"][0]["elaborationRound"], 2)
+            self.assertEqual(t3_sc["items"][0]["metaActions"], ["elaborate", "hold", "other"])
+            self.assertEqual(t3_sc["heldItems"][0]["metaActions"], ["elaborate", "hold", "other"])
+
+            # 5. Resolve both remaining items (option + Other on held item) -> held_items & pending_elaboration become empty
+            t3_sub = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "submit_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "panel_id": t3_sc["panelId"],
+                        "decisions": {
+                            "item-elab": {"mode": "option", "selected": ["json"], "otherText": "", "elaborateNote": ""},
+                            "item-hold": {"mode": "other", "selected": [], "otherText": "Keep strictly offline", "elaborateNote": ""},
+                        },
+                    },
+                },
+            )
+            self.assertFalse(t3_sub["result"].get("isError", False))
+            self.assertEqual(t3_sub["result"]["structuredContent"]["counts"], {"answered": 2, "elaborate": 0, "held": 0})
+
+            saved_doc = json.loads((data_dir / "decks.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_doc["decks"]["demo"]["held_items"], {})
+            self.assertEqual(saved_doc["decks"]["demo"]["pending_elaboration"], {})
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

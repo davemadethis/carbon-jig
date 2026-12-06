@@ -1,0 +1,9 @@
+# Carbon Jig Visual Decision & Questions Panel
+
+Whenever you finish a turn that proposes paths forward, offers next-step options, or asks the user one or more questions or approvals, present them through the `present_decisions` MCP tool (`carbon-jig_cjig-ui`) in **one unified panel** instead of listing prose option walls or calling `ask_question`:
+
+1. **Single-panel presentation:** Group all current questions and proposed paths forward into `items` (with stable kebab-case `id`s, concise `title`s, and concrete `options`) under a consistent `deck_id` (such as the repository or task slug). Keep surrounding chat text brief rather than repeating every option list in prose. Every item automatically renders **`Elaborate`**, **`Hold`**, and **`Other`** (with its own per-item text input) alongside its concrete option buttons.
+2. **Answered items (`option` or `Other`):** Any item where the user selected a concrete option button or entered text in **`Other`** is decided — act on it immediately in your turn and **omit** it from the next `present_decisions` call.
+3. **`Elaborate` items:** Re-include each item marked **`Elaborate`** in `items` on your next `present_decisions` call (`elaborated: true`) with thorough `context` (deeper background, trade-offs, relevant files/specs, and consequences). All concrete options plus `Elaborate`, `Hold`, and `Other` remain available on elaborated items.
+4. **`Hold` items:** Keep items marked **`Hold`** in `held_items` (also persisted automatically by `deck_id`) so subsequent panels show the **Held Items** list with all concrete options plus `Elaborate`, `Hold`, and `Other` until the user answers or drops them.
+5. **Completion:** When all items are answered, zero items need elaboration, no held items await follow-up, and executing the user's choice raises no new questions or paths forward, complete the turn directly without calling `present_decisions`.

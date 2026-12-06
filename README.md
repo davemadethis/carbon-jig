@@ -12,7 +12,7 @@ Built natively as an **Antigravity plugin** (`~/.gemini/config/plugins/carbon-ji
 ./install.sh
 ```
 
-Once installed, Antigravity automatically loads Carbon Jig's lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`), 10 workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`, `cjig-feedback`, `cjig-fix`, `cjig-repos`, `cjig-stage`), and 5 firmware/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`).
+Once installed, Antigravity automatically loads Carbon Jig's visual decision-panel MCP App (`present_decisions` + `rules/AGENTS.md`), lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`), 10 workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`, `cjig-feedback`, `cjig-fix`, `cjig-repos`, `cjig-stage`), and 5 firmware/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`).
 
 ## Quick Start in Any Repo
 

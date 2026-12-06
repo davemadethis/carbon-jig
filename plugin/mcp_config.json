@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cjig-ui": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/cjig_ui_server.py",
+        "--data_dir=${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

@@ -1,1 +1,17 @@
-{}
+{
+  "cjig-decision-ui": {
+    "spec": ".cjig/specs/cjig-decision-ui.md",
+    "state": "building",
+    "owns": [
+      "plugin/**",
+      "docs/plugin.md",
+      "install.sh",
+      ".cjig/scripts/check.sh",
+      "tests/smoke.py",
+      "README.md"
+    ],
+    "shares": [],
+    "after": [],
+    "reserved": {}
+  }
+}

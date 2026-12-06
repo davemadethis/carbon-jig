@@ -1,7 +1,7 @@
 {
   "cjig-decision-ui": {
     "spec": ".cjig/specs/cjig-decision-ui.md",
-    "state": "building",
+    "state": "gated",
     "owns": [
       "plugin/**",
       "docs/plugin.md",
@@ -12,6 +12,7 @@
     ],
     "shares": [],
     "after": [],
-    "reserved": {}
+    "reserved": {},
+    "gated_hunk_hash": "30803e1d94cd0f0b"
   }
 }

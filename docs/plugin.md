@@ -13,7 +13,7 @@ The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plu
 
 ## Decision Panel MCP App and Rule
 
-`plugin/mcp_config.json` launches `plugin/mcp/cjig_ui_server.py`, a zero-dependency stdlib-Python MCP App server serving `ui://cjig/decision-panel.html` (`plugin/mcp/cjig_panel.html`, MIME `text/html;profile=mcp-app`) alongside `present_decisions`, `open_decisions_pane`, `save_decision_draft`, and `submit_decisions`. While the plugin is enabled, `plugin/rules/AGENTS.md` directs turns ending with questions or proposed paths forward into one unified button panel where every item — new, elaborated with expanded context, or carried in the held list — offers concrete choices plus `Elaborate`, `Hold`, and a per-item `Other` text box.
+`plugin/mcp_config.json` launches `plugin/mcp/cjig_ui_server.py`, a zero-dependency stdlib-Python MCP App server serving `ui://cjig/decision-panel.html` (`plugin/mcp/cjig_panel.html`, MIME `text/html;profile=mcp-app`) alongside `present_decisions`, `open_decisions_pane`, `get_decision_panel_state`, `save_decision_draft`, and `submit_decisions`. While the plugin is enabled, `plugin/rules/AGENTS.md` directs turns ending with questions or proposed paths forward into one unified button panel where every item — new, elaborated with expanded context, or carried in the held list — offers concrete choices plus `Elaborate`, `Hold`, and a per-item `Other` text box.
 
 ## Skills and Seed Templates
 

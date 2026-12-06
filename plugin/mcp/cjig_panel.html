@@ -514,9 +514,12 @@
   "use strict";
 
   const PROTOCOL_VERSION = "2026-01-26";
+  const RPC_TIMEOUT_MS = 8000;
   let nextRpcId = 1;
   const pendingRpc = new Map();
+  let initialized = false;
   let hostCapabilities = {};
+  let localDirty = false;
   let state = {
     panelId: "",
     deckId: "default",
@@ -532,22 +535,53 @@
   };
   let saveTimer = null;
 
+  function canCallServerTools() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.serverTools);
+  }
+
+  function canSendMessage() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.message);
+  }
+
+  function canUpdateModelContext() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.updateModelContext);
+  }
+
   function postToHost(payload) {
     if (window.parent && window.parent !== window) {
       window.parent.postMessage(payload, "*");
     }
   }
 
-  function rpcRequest(method, params) {
+  function rpcRequest(method, params, timeoutMs) {
+    if (!window.parent || window.parent === window) {
+      return Promise.reject(new Error("No MCP App host window"));
+    }
     const id = nextRpcId++;
+    const waitMs = timeoutMs || RPC_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
-      pendingRpc.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (pendingRpc.has(id)) {
+          pendingRpc.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }
+      }, waitMs);
+      pendingRpc.set(id, { resolve, reject, timer });
       postToHost({ jsonrpc: "2.0", id, method, params });
     });
   }
 
   function rpcNotify(method, params) {
     postToHost({ jsonrpc: "2.0", method, params: params || {} });
+  }
+
+  function slugifyId(raw, fallback) {
+    const slug = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return slug || fallback;
   }
 
   function applyHostContext(ctx) {
@@ -570,21 +604,39 @@
   }
 
   function normalizeClientItem(raw, idx, isHeld) {
-    const title = String((raw && (raw.title || raw.question)) || `Item ${idx}`);
-    const id = String((raw && raw.id) || `item-${idx}`);
-    const opts = Array.isArray(raw && raw.options)
-      ? raw.options.map((o, i) => {
-          if (typeof o === "string") {
-            return { id: `opt-${i + 1}`, label: o, description: "", recommended: false };
-          }
-          return {
-            id: String(o.id || `opt-${i + 1}`),
-            label: String(o.label || o.id || `Option ${i + 1}`),
-            description: String(o.description || ""),
-            recommended: Boolean(o.recommended),
-          };
-        })
-      : [];
+    const title = String((raw && (raw.title || raw.question)) || `Item ${idx}`).trim() || `Item ${idx}`;
+    const rawId = String((raw && raw.id) || "").trim();
+    const id = rawId || slugifyId(title.slice(0, 48), `item-${idx}`);
+    const seenOptIds = new Set();
+    const opts = [];
+    if (Array.isArray(raw && raw.options)) {
+      raw.options.forEach((o, i) => {
+        let label = "";
+        let baseId = "";
+        let description = "";
+        let recommended = false;
+        if (typeof o === "string") {
+          label = o.trim();
+          if (!label) return;
+          baseId = slugifyId(label, `opt-${i + 1}`);
+        } else if (o && typeof o === "object") {
+          label = String(o.label || o.id || `Option ${i + 1}`).trim();
+          baseId = String(o.id || "").trim() || slugifyId(label, `opt-${i + 1}`);
+          description = String(o.description || "").trim();
+          recommended = Boolean(o.recommended);
+        } else {
+          return;
+        }
+        let oid = baseId;
+        let sfx = 2;
+        while (seenOptIds.has(oid)) {
+          oid = `${baseId}-${sfx}`;
+          sfx++;
+        }
+        seenOptIds.add(oid);
+        opts.push({ id: oid, label, description, recommended });
+      });
+    }
     return {
       id,
       title,
@@ -613,8 +665,30 @@
     state.draft = nextDraft;
   }
 
+  function hydratePanelState(deckId, panelId) {
+    if (!canCallServerTools()) return;
+    if (!panelId || panelId === "panel-live" || panelId === "panel-empty") return;
+    rpcRequest("tools/call", {
+      name: "get_decision_panel_state",
+      arguments: { deck_id: deckId, panel_id: panelId },
+    })
+      .then((res) => {
+        const sc = res && res.structuredContent;
+        if (!sc || !sc.found) return;
+        if (state.panelId !== panelId || localDirty) return;
+        if (sc.draft && typeof sc.draft === "object") {
+          state.draft = JSON.parse(JSON.stringify(sc.draft));
+        }
+        state.submitted = Boolean(sc.submitted);
+        ensureDraftEntries();
+        render();
+      })
+      .catch(() => {});
+  }
+
   function loadStructuredPayload(sc) {
     if (!sc || typeof sc !== "object") return;
+    localDirty = false;
     state.panelId = String(sc.panelId || state.panelId || "panel-live");
     state.deckId = String(sc.deckId || sc.deck_id || "default");
     state.title = String(sc.title || "Decisions & Paths Forward");
@@ -632,20 +706,26 @@
     state.errorItemId = "";
     ensureDraftEntries();
     render();
+    if (sc.panelId) {
+      hydratePanelState(state.deckId, state.panelId);
+    }
   }
 
-  function scheduleDraftSave() {
-    if (!state.panelId) return;
+  function scheduleDraftSave(extraArgs) {
+    if (!state.panelId || state.panelId === "panel-live") return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
-      if (hostCapabilities && hostCapabilities.serverTools === false) return;
+      if (!canCallServerTools()) return;
       rpcRequest("tools/call", {
         name: "save_decision_draft",
-        arguments: {
-          deck_id: state.deckId,
-          panel_id: state.panelId,
-          draft: state.draft,
-        },
+        arguments: Object.assign(
+          {
+            deck_id: state.deckId,
+            panel_id: state.panelId,
+            draft: state.draft,
+          },
+          extraArgs || {}
+        ),
       }).catch(() => {});
     }, 220);
   }
@@ -663,6 +743,7 @@
   }
 
   function selectOption(item, optId) {
+    localDirty = true;
     const ch = getItemChoice(item.id, item.held);
     if (item.multiSelect) {
       const cur = new Set(ch.mode === "option" ? ch.selected : []);
@@ -689,6 +770,7 @@
   }
 
   function selectMeta(item, mode) {
+    localDirty = true;
     const ch = getItemChoice(item.id, item.held);
     if (ch.mode === mode && !(item.held && mode === "hold")) {
       ch.mode = item.held ? "hold" : "";
@@ -712,6 +794,7 @@
   }
 
   function holdRemaining() {
+    localDirty = true;
     for (const it of state.items) {
       const ch = getItemChoice(it.id, false);
       if (!ch.mode) {
@@ -803,7 +886,7 @@
 
     let messageText = buildLocalFallbackMessage(decisions);
     try {
-      if (!hostCapabilities || hostCapabilities.serverTools !== false) {
+      if (canCallServerTools()) {
         const srvRes = await rpcRequest("tools/call", {
           name: "submit_decisions",
           arguments: {
@@ -826,8 +909,7 @@
         }
       }
 
-      const canMessage = !hostCapabilities || hostCapabilities.message !== false;
-      if (canMessage) {
+      if (canSendMessage()) {
         await rpcRequest("ui/message", {
           role: "user",
           content: [{ type: "text", text: messageText }],
@@ -839,12 +921,14 @@
         return;
       }
 
-      if (hostCapabilities && hostCapabilities.updateModelContext) {
+      if (canUpdateModelContext()) {
         await rpcRequest("ui/update-model-context", {
           content: [{ type: "text", text: messageText }],
           structuredContent: { deckId: state.deckId, decisions },
         });
       }
+
+      // Surface without chat dispatch (e.g. global full-page view or standalone preview): persist + show copyable summary
       state.submitted = true;
       state.submitting = false;
       state.fallbackCopyText = messageText;
@@ -964,6 +1048,7 @@
       ta.value = ch.otherText || "";
       ta.disabled = state.submitted || state.submitting;
       ta.addEventListener("input", (ev) => {
+        localDirty = true;
         ch.otherText = ev.target.value;
         scheduleDraftSave();
       });
@@ -978,6 +1063,7 @@
       inp.value = ch.elaborateNote || "";
       inp.disabled = state.submitted || state.submitting;
       inp.addEventListener("input", (ev) => {
+        localDirty = true;
         ch.elaborateNote = ev.target.value;
         scheduleDraftSave();
       });
@@ -1025,7 +1111,10 @@
       const editBtn = el("button", "secondary-btn", "Edit / Resend");
       editBtn.type = "button";
       editBtn.addEventListener("click", () => {
+        localDirty = true;
         state.submitted = false;
+        state.fallbackCopyText = "";
+        scheduleDraftSave({ submitted: false });
         render();
       });
       sb.appendChild(editBtn);
@@ -1086,7 +1175,12 @@
         btnGroup.appendChild(holdRemBtn);
       }
 
-      const submitBtn = el("button", "primary-btn", state.submitting ? "Submitting..." : "Submit Decisions");
+      const submitLabel = state.submitting
+        ? "Submitting..."
+        : initialized && !canSendMessage()
+        ? "Save Decisions"
+        : "Submit Decisions";
+      const submitBtn = el("button", "primary-btn", submitLabel);
       submitBtn.type = "button";
       submitBtn.disabled = state.submitting;
       submitBtn.addEventListener("click", submitAll);
@@ -1107,6 +1201,7 @@
       const pending = pendingRpc.get(msg.id);
       if (pending) {
         pendingRpc.delete(msg.id);
+        if (pending.timer) clearTimeout(pending.timer);
         if (msg.error) pending.reject(msg.error);
         else pending.resolve(msg.result);
       }
@@ -1134,22 +1229,25 @@
     }
   });
 
-  // Auto-report height changes to inline iframe container without duplicate-size feedback loops
+  // Auto-report height changes to inline iframe container after handshake without duplicate-size loops
+  let lastW = 0;
+  let lastH = 0;
+  function reportSizeIfChanged() {
+    if (!initialized) return;
+    const root = document.getElementById("app-root");
+    if (!root) return;
+    const rect = root.getBoundingClientRect();
+    const w = Math.ceil(rect.width);
+    const h = Math.ceil(rect.height);
+    if (h > 0 && (w !== lastW || h !== lastH)) {
+      lastW = w;
+      lastH = h;
+      rpcNotify("ui/notifications/size-changed", { width: w, height: h });
+    }
+  }
+
   if (typeof ResizeObserver !== "undefined") {
-    let lastW = 0;
-    let lastH = 0;
-    const ro = new ResizeObserver(() => {
-      const root = document.getElementById("app-root");
-      if (!root) return;
-      const rect = root.getBoundingClientRect();
-      const w = Math.ceil(rect.width);
-      const h = Math.ceil(rect.height);
-      if (h > 0 && (w !== lastW || h !== lastH)) {
-        lastW = w;
-        lastH = h;
-        rpcNotify("ui/notifications/size-changed", { width: w, height: h });
-      }
-    });
+    const ro = new ResizeObserver(reportSizeIfChanged);
     ro.observe(document.getElementById("app-root"));
   }
 
@@ -1164,7 +1262,13 @@
         hostCapabilities = initRes.hostCapabilities || {};
         applyHostContext(initRes.hostContext);
       }
+      initialized = true;
       rpcNotify("ui/notifications/initialized", {});
+      reportSizeIfChanged();
+      if (state.panelId && state.panelId !== "panel-live" && state.panelId !== "panel-empty") {
+        hydratePanelState(state.deckId, state.panelId);
+        render();
+      }
     })
     .catch(() => {
       // Standalone browser preview fallback

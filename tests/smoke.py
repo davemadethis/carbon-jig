@@ -932,21 +932,42 @@ class CarbonJigSmokeTests(unittest.TestCase):
             tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
             self.assertEqual(
                 set(tools_by_name.keys()),
-                {"present_decisions", "open_decisions_pane", "save_decision_draft", "submit_decisions"},
+                {
+                    "present_decisions",
+                    "open_decisions_pane",
+                    "get_decision_panel_state",
+                    "save_decision_draft",
+                    "submit_decisions",
+                },
             )
             self.assertEqual(tools_by_name["present_decisions"]["_meta"]["ui"]["resourceUri"], "ui://cjig/decision-panel.html")
             self.assertEqual(tools_by_name["present_decisions"]["_meta"]["ui"]["visibility"], ["model", "app"])
+            self.assertNotIn("required", tools_by_name["present_decisions"]["inputSchema"])
+            self.assertEqual(tools_by_name["get_decision_panel_state"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(tools_by_name["save_decision_draft"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(tools_by_name["submit_decisions"]["_meta"]["ui"]["visibility"], ["app"])
 
             res_read = rpc_jsonl("resources/read", {"uri": "ui://cjig/decision-panel.html"})
             res_item = res_read["result"]["contents"][0]
             self.assertEqual(res_item["mimeType"], "text/html;profile=mcp-app")
-            for token in ("ui/initialize", "ui/notifications/initialized", "ui/message", "Elaborate", "Hold", "Other"):
+            for token in (
+                "ui/initialize",
+                "ui/notifications/initialized",
+                "ui/message",
+                "get_decision_panel_state",
+                "Elaborate",
+                "Hold",
+                "Other",
+            ):
                 self.assertIn(token, res_item["text"])
 
             bad_uri = rpc_jsonl("resources/read", {"uri": "ui://cjig/unknown.html"})
             self.assertEqual(bad_uri["error"]["code"], -32602)
+
+            # Malformed / oversized Content-Length frame is rejected without crashing stdio loop
+            proc.stdin.write(b"Content-Length: 999999999\r\n\r\n")
+            proc.stdin.flush()
+            self.assertEqual(rpc_jsonl("ping")["result"], {})
 
             # 2. Refused cases before any deck state exists
             empty_err = rpc_jsonl("tools/call", {"name": "present_decisions", "arguments": {"deck_id": "demo", "items": []}})
@@ -1033,8 +1054,32 @@ class CarbonJigSmokeTests(unittest.TestCase):
                 },
             )
             self.assertTrue(save_res["result"]["structuredContent"]["ok"])
+            reload_pre = rpc_jsonl(
+                "tools/call",
+                {"name": "get_decision_panel_state", "arguments": {"deck_id": "demo", "panel_id": t1_panel_id}},
+            )["result"]["structuredContent"]
+            self.assertTrue(reload_pre["found"])
+            self.assertFalse(reload_pre["submitted"])
+            self.assertEqual(reload_pre["draft"]["item-other"]["otherText"], "Tag v1.0.2-rc1 first")
+
             pane_res = rpc_jsonl("tools/call", {"name": "open_decisions_pane", "arguments": {"deck_id": "demo"}})
             self.assertEqual(pane_res["result"]["structuredContent"]["draft"]["item-other"]["otherText"], "Tag v1.0.2-rc1 first")
+
+            # Re-presenting before submission carries forward unsent draft selections/otherText (B1)
+            t1_re_present = rpc_jsonl(
+                "tools/call",
+                {
+                    "name": "present_decisions",
+                    "arguments": {
+                        "deck_id": "demo",
+                        "title": "Release Plan",
+                        "items": t1_sc["items"],
+                    },
+                },
+            )["result"]["structuredContent"]
+            t1_panel_id = t1_re_present["panelId"]
+            self.assertEqual(t1_re_present["draft"]["item-other"]["otherText"], "Tag v1.0.2-rc1 first")
+            self.assertEqual(t1_re_present["draft"]["item-opt"]["selected"], ["merge-main"])
 
             # Refused submit cases on Turn 1 (missing item, empty Other text, unselected mode, unknown option ID)
             missing_sub = rpc_jsonl(
@@ -1107,6 +1152,11 @@ class CarbonJigSmokeTests(unittest.TestCase):
                 },
             )
             self.assertFalse(t1_sub["result"].get("isError", False))
+            reload_post = rpc_jsonl(
+                "tools/call",
+                {"name": "get_decision_panel_state", "arguments": {"deck_id": "demo", "panel_id": t1_panel_id}},
+            )["result"]["structuredContent"]
+            self.assertTrue(reload_post["submitted"])
             t1_msg = t1_sub["result"]["structuredContent"]["messageText"]
             self.assertEqual(t1_sub["result"]["structuredContent"]["counts"], {"answered": 2, "elaborate": 1, "held": 1})
             self.assertIn("### Answered", t1_msg)
@@ -1176,20 +1226,17 @@ class CarbonJigSmokeTests(unittest.TestCase):
                     "name": "present_decisions",
                     "arguments": {
                         "deck_id": "demo",
-                        "items": [
-                            {
-                                "id": "item-elab",
-                                "title": "Storage backend",
-                                "context": "POSIX os.replace is atomic on the same filesystem, leaving prior decks.json intact on crash.",
-                                "options": [{"id": "json", "label": "Atomic JSON"}, {"id": "sqlite", "label": "SQLite"}],
-                            }
-                        ],
+                        # Omit items (rescues pending_elaboration!) AND pass terse held_items stub (preserves saved options!)
+                        "held_items": [{"id": "item-hold", "title": "Telemetry export"}],
                     },
                 },
             )
             t3_sc = t3_present["result"]["structuredContent"]
+            self.assertEqual(t3_sc["items"][0]["id"], "item-elab")
             self.assertEqual(t3_sc["items"][0]["elaborationRound"], 2)
+            self.assertEqual(len(t3_sc["items"][0]["options"]), 2)
             self.assertEqual(t3_sc["items"][0]["metaActions"], ["elaborate", "hold", "other"])
+            self.assertEqual(len(t3_sc["heldItems"][0]["options"]), 2)
             self.assertEqual(t3_sc["heldItems"][0]["metaActions"], ["elaborate", "hold", "other"])
 
             # 5. Resolve both remaining items (option + Other on held item) -> held_items & pending_elaboration become empty

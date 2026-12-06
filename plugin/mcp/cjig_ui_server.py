@@ -4,6 +4,7 @@
 Serves `ui://cjig/decision-panel.html` (`text/html;profile=mcp-app`) and tools:
 - `present_decisions`: inline unified button panel for questions & proposed paths forward
 - `open_decisions_pane`: side-pane / global view entrypoint for active decisions & held items
+- `get_decision_panel_state` (app-only): hydrates saved draft & submitted status across inline iframe reloads
 - `save_decision_draft` (app-only): eager draft persistence across iframe reloads
 - `submit_decisions` (app-only): validates choices, updates held/elaboration state, formats user turn message
 """
@@ -24,6 +25,7 @@ SERVER_VERSION = "1.0.2"
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 APP_RESOURCE_URI = "ui://cjig/decision-panel.html"
 APP_MIME_TYPE = "text/html;profile=mcp-app"
+MAX_STDIO_FRAME_BYTES = 16 * 1024 * 1024
 
 
 class DeckStore:
@@ -40,13 +42,13 @@ class DeckStore:
             doc = json.loads(self.state_file.read_text(encoding="utf-8"))
             if isinstance(doc, dict) and isinstance(doc.get("decks"), dict):
                 return doc
-        except Exception:
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            sys.stderr.write(f"cjig-ui: failed reading {self.state_file}, resetting state: {exc}\n")
         return {"decks": {}, "last_deck_id": "default"}
 
     def save(self, doc: dict[str, Any]) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".json.tmp")
+        tmp = self.state_file.with_name(f"{self.state_file.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, self.state_file)
 
@@ -57,12 +59,14 @@ class DeckStore:
                 "held_items": {},
                 "pending_elaboration": {},
                 "drafts": {},
+                "submitted_panels": {},
                 "last_panel": None,
             }
         deck = decks[deck_id]
         deck.setdefault("held_items", {})
         deck.setdefault("pending_elaboration", {})
         deck.setdefault("drafts", {})
+        deck.setdefault("submitted_panels", {})
         deck.setdefault("last_panel", None)
         return deck
 
@@ -154,6 +158,44 @@ def _tool_error(msg: str) -> dict[str, Any]:
     }
 
 
+def _merge_saved_item_fields(item: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(saved, dict):
+        return item
+    if not item.get("options") and isinstance(saved.get("options"), list):
+        item["options"] = list(saved["options"])
+    if not item.get("summary") and saved.get("summary"):
+        item["summary"] = str(saved["summary"])
+    if not item.get("context") and saved.get("context"):
+        item["context"] = str(saved["context"])
+    item["elaborated"] = bool(item.get("elaborated", False) or saved.get("elaborated", False) or bool(item.get("context")))
+    item["elaborationRound"] = max(int(item.get("elaborationRound", 0) or 0), int(saved.get("elaborationRound", 0) or 0))
+    item["multiSelect"] = bool(item.get("multiSelect", False) or saved.get("multiSelect", False))
+    return item
+
+
+def _seed_item_draft(item: dict[str, Any], default_mode: str, prev_entry: Any) -> dict[str, Any]:
+    base = {
+        "mode": default_mode,
+        "selected": [],
+        "otherText": "",
+        "elaborateNote": "",
+    }
+    if not isinstance(prev_entry, dict):
+        return base
+    base["otherText"] = str(prev_entry.get("otherText", "") or "")
+    base["elaborateNote"] = str(prev_entry.get("elaborateNote", "") or "")
+    pmode = str(prev_entry.get("mode", "") or "").strip()
+    if pmode == "option":
+        valid_ids = {str(o["id"]) for o in item.get("options", []) if isinstance(o, dict) and "id" in o}
+        psel = [str(s) for s in (prev_entry.get("selected") or []) if str(s) and (not valid_ids or str(s) in valid_ids)]
+        if psel:
+            base["mode"] = "option"
+            base["selected"] = psel
+    elif pmode in {"other", "elaborate", "hold"}:
+        base["mode"] = pmode
+    return base
+
+
 def handle_present_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str, Any]:
     deck_id = str(args.get("deck_id", "") or "default").strip() or "default"
     title = str(args.get("title", "") or "Decisions & Paths Forward").strip()
@@ -181,6 +223,8 @@ def handle_present_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str
             it = _normalize_item(raw_it, idx, is_held=False, pending_elab=pending_elab)
             if it["id"] in seen_ids:
                 return _tool_error(f"duplicate item id '{it['id']}' in panel")
+            elab_saved = (pending_elab.get(it["id"]) or {}).get("item") if isinstance(pending_elab.get(it["id"]), dict) else None
+            _merge_saved_item_fields(it, elab_saved or persisted_held.get(it["id"]))
             seen_ids.add(it["id"])
             norm_items.append(it)
 
@@ -195,7 +239,21 @@ def handle_present_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str
     except ValueError as exc:
         return _tool_error(str(exc))
 
-    # Merge persisted held items so held items are never accidentally dropped between turns
+    # Rescue any pending elaboration item omitted by the caller so Elaborate items are never dropped
+    for eid, erec in list(pending_elab.items()):
+        if eid in seen_ids or eid in explicit_held_map or eid in resolved_ids:
+            continue
+        saved_eitem = erec.get("item") if isinstance(erec, dict) else None
+        if isinstance(saved_eitem, dict) and saved_eitem.get("id") and saved_eitem.get("title"):
+            rescued = dict(saved_eitem)
+            rescued["held"] = False
+            rescued["elaborated"] = True
+            rescued["elaborationRound"] = max(int(rescued.get("elaborationRound", 0) or 0), int(erec.get("round", 1) or 1))
+            rescued["metaActions"] = ["elaborate", "hold", "other"]
+            seen_ids.add(eid)
+            norm_items.append(rescued)
+
+    # Merge persisted held items non-destructively so options/context are never wiped by terse stubs
     merged_held_map: dict[str, dict[str, Any]] = {}
     for hid, saved_item in persisted_held.items():
         if hid in seen_ids or hid in resolved_ids:
@@ -208,11 +266,22 @@ def handle_present_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str
 
     for hid, hit in explicit_held_map.items():
         if hid not in seen_ids and hid not in resolved_ids:
-            merged_held_map[hid] = hit
+            merged_held_map[hid] = _merge_saved_item_fields(hit, merged_held_map.get(hid))
 
     merged_held = list(merged_held_map.values())
     if not norm_items and not merged_held:
         return _tool_error("at least one item must be provided in 'items' or 'held_items'")
+
+    # Carry forward unsent draft choices when replacing an unsubmitted panel on the same deck
+    unsent_draft: dict[str, Any] = {}
+    prev_panel = deck.get("last_panel")
+    if isinstance(prev_panel, dict):
+        prev_pid = str(prev_panel.get("panelId", "") or "")
+        was_submitted = bool(prev_panel.get("submitted", False) or deck.get("submitted_panels", {}).get(prev_pid, False))
+        if not was_submitted:
+            cand = deck.get("drafts", {}).get(prev_pid) or prev_panel.get("draft") or {}
+            if isinstance(cand, dict):
+                unsent_draft = cand
 
     # Persist current held map and clear consumed elaboration markers now reflected on norm_items
     deck["held_items"] = {h["id"]: h for h in merged_held}
@@ -227,26 +296,18 @@ def handle_present_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str
 
     initial_draft: dict[str, dict[str, Any]] = {}
     for it in norm_items:
-        initial_draft[it["id"]] = {
-            "mode": "",
-            "selected": [],
-            "otherText": "",
-            "elaborateNote": "",
-        }
+        initial_draft[it["id"]] = _seed_item_draft(it, "", unsent_draft.get(it["id"]))
     for hit in merged_held:
-        initial_draft[hit["id"]] = {
-            "mode": "hold",
-            "selected": [],
-            "otherText": "",
-            "elaborateNote": "",
-        }
+        initial_draft[hit["id"]] = _seed_item_draft(hit, "hold", unsent_draft.get(hit["id"]))
 
     deck["drafts"][panel_id] = initial_draft
+    deck["submitted_panels"][panel_id] = False
     # Keep at most 16 recent panel drafts per deck
     if len(deck["drafts"]) > 16:
         oldest_keys = list(deck["drafts"].keys())[:-16]
         for ok in oldest_keys:
             deck["drafts"].pop(ok, None)
+            deck["submitted_panels"].pop(ok, None)
 
     structured = {
         "panelId": panel_id,
@@ -282,6 +343,7 @@ def handle_open_decisions_pane(store: DeckStore, args: dict[str, Any]) -> dict[s
         out = dict(last_panel)
         if isinstance(saved_draft, dict):
             out["draft"] = saved_draft
+        out["submitted"] = bool(deck.get("submitted_panels", {}).get(pid, out.get("submitted", False)))
         return {
             "content": [{"type": "text", "text": f"Opened Carbon Jig Decision Panel for deck '{deck_id}'."}],
             "structuredContent": out,
@@ -302,6 +364,35 @@ def handle_open_decisions_pane(store: DeckStore, args: dict[str, Any]) -> dict[s
     }
 
 
+def handle_get_decision_panel_state(store: DeckStore, args: dict[str, Any]) -> dict[str, Any]:
+    deck_id = str(args.get("deck_id", "") or "default").strip() or "default"
+    panel_id = str(args.get("panel_id", "") or "").strip()
+    if not panel_id:
+        return _tool_error("'panel_id' is required")
+    doc = store.load()
+    deck = store.get_deck(doc, deck_id)
+    saved_draft = deck.get("drafts", {}).get(panel_id)
+    last_panel = deck.get("last_panel")
+    matches_last = isinstance(last_panel, dict) and last_panel.get("panelId") == panel_id
+    if not isinstance(saved_draft, dict) and matches_last and isinstance(last_panel.get("draft"), dict):
+        saved_draft = last_panel["draft"]
+    submitted = bool(
+        deck.get("submitted_panels", {}).get(panel_id, False)
+        or (matches_last and bool(last_panel.get("submitted", False)))
+    )
+    found = isinstance(saved_draft, dict) or matches_last
+    return {
+        "content": [{"type": "text", "text": "ok"}],
+        "structuredContent": {
+            "found": found,
+            "deckId": deck_id,
+            "panelId": panel_id,
+            "draft": saved_draft if isinstance(saved_draft, dict) else None,
+            "submitted": submitted,
+        },
+    }
+
+
 def handle_save_decision_draft(store: DeckStore, args: dict[str, Any]) -> dict[str, Any]:
     deck_id = str(args.get("deck_id", "") or "default").strip() or "default"
     panel_id = str(args.get("panel_id", "") or "").strip()
@@ -311,8 +402,12 @@ def handle_save_decision_draft(store: DeckStore, args: dict[str, Any]) -> dict[s
     doc = store.load()
     deck = store.get_deck(doc, deck_id)
     deck["drafts"][panel_id] = draft
+    if "submitted" in args:
+        deck["submitted_panels"][panel_id] = bool(args["submitted"])
     if isinstance(deck.get("last_panel"), dict) and deck["last_panel"].get("panelId") == panel_id:
         deck["last_panel"]["draft"] = draft
+        if "submitted" in args:
+            deck["last_panel"]["submitted"] = bool(args["submitted"])
     store.save(doc)
     return {
         "content": [{"type": "text", "text": "saved"}],
@@ -432,6 +527,7 @@ def handle_submit_decisions(store: DeckStore, args: dict[str, Any]) -> dict[str,
 
     if panel_id:
         deck["drafts"][panel_id] = decisions
+        deck["submitted_panels"][panel_id] = True
         if isinstance(deck.get("last_panel"), dict) and deck["last_panel"].get("panelId") == panel_id:
             deck["last_panel"]["draft"] = decisions
             deck["last_panel"]["submitted"] = True
@@ -513,7 +609,6 @@ def build_tools_manifest() -> list[dict[str, Any]]:
             ),
             "inputSchema": {
                 "type": "object",
-                "required": ["items"],
                 "properties": {
                     "deck_id": {"type": "string", "description": "Workspace or topic key used to persist held items across turns (default: 'default')."},
                     "title": {"type": "string", "description": "Heading displayed at the top of the panel."},
@@ -553,6 +648,24 @@ def build_tools_manifest() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "get_decision_panel_state",
+            "title": "Get Decision Panel State",
+            "description": "App-only helper that hydrates saved draft selections and submitted status across inline view reloads.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["panel_id"],
+                "properties": {
+                    "deck_id": {"type": "string"},
+                    "panel_id": {"type": "string"},
+                },
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"],
+                }
+            },
+        },
+        {
             "name": "save_decision_draft",
             "title": "Save Decision Draft",
             "description": "App-only helper that persists in-progress button selections and Other text inputs.",
@@ -563,6 +676,7 @@ def build_tools_manifest() -> list[dict[str, Any]]:
                     "deck_id": {"type": "string"},
                     "panel_id": {"type": "string"},
                     "draft": {"type": "object"},
+                    "submitted": {"type": "boolean"},
                 },
             },
             "_meta": {
@@ -690,6 +804,8 @@ class McpUiServer:
                     res = handle_present_decisions(self.store, targs)
                 elif tname == "open_decisions_pane":
                     res = handle_open_decisions_pane(self.store, targs)
+                elif tname == "get_decision_panel_state":
+                    res = handle_get_decision_panel_state(self.store, targs)
                 elif tname == "save_decision_draft":
                     res = handle_save_decision_draft(self.store, targs)
                 elif tname == "submit_decisions":
@@ -726,12 +842,14 @@ def _read_stdio_message(stdin_buf: Any) -> tuple[dict[str, Any] | None, str]:
             continue
         if stripped.lower().startswith(b"content-length:"):
             length = int(stripped.split(b":", 1)[1].strip())
+            if length < 0 or length > MAX_STDIO_FRAME_BYTES:
+                raise ValueError(f"Content-Length {length} out of bounds (max {MAX_STDIO_FRAME_BYTES})")
             while True:
                 hdr = stdin_buf.readline()
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
             body = stdin_buf.read(length)
-            if not body:
+            if not body or len(body) < length:
                 return None, "eof"
             return json.loads(body.decode("utf-8")), "framing"
         return json.loads(stripped.decode("utf-8")), "jsonl"
@@ -768,8 +886,8 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         try:
             msg, mode = _read_stdio_message(stdin_buf)
-        except json.JSONDecodeError as exc:
-            sys.stderr.write(f"cjig-ui: invalid JSON on stdin: {exc}\n")
+        except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+            sys.stderr.write(f"cjig-ui: invalid frame on stdin: {exc}\n")
             continue
         if msg is None:
             break

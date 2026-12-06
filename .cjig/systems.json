@@ -7,12 +7,20 @@
     },
     "plugin": {
       "page": "docs/plugin.md",
-      "code": ["plugin/hooks/**", "plugin/plugin.json", "plugin/hooks.json", "plugin/skills/**"],
+      "code": [
+        "plugin/hooks/**",
+        "plugin/mcp/**",
+        "plugin/rules/**",
+        "plugin/plugin.json",
+        "plugin/hooks.json",
+        "plugin/mcp_config.json",
+        "plugin/skills/**"
+      ],
       "tests": ["tests/smoke.py"],
       "depends": ["engine"]
     }
   },
   "boards": [],
   "deep_subsystems": {},
-  "not_docs": ["plugin/templates/**", "plugin/skills/**", "plugin/README.md", "ref/**"]
+  "not_docs": ["plugin/templates/**", "plugin/skills/**", "plugin/rules/**", "plugin/README.md", "ref/**"]
 }

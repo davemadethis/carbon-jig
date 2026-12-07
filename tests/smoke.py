@@ -425,6 +425,124 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertIn("uncommitted changes; kept worktree", mg_dirty.stdout)
         self.assertTrue(wt.is_dir())
 
+    def test_subagent_dispatch_briefs_next_and_skill_parity(self) -> None:
+        repo = self._init_sample_repo("dispatch-repo")
+        (repo / ".cjig" / "specs" / "worker-task.md").write_text(
+            "# worker-task: add mul\n\nScope: No phase\n\n## Intent\nAdd mul.\n\n"
+            "## Done when\n- [ ] mul works\n\n## Touches\n- `src/calc/math_logic.py`\n",
+            encoding="utf-8",
+        )
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "add worker-task spec").returncode, 0)
+
+        # 1. `cjig open` prints worker subagent dispatch next step
+        op = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "open", "worker-task",
+            "--spec", ".cjig/specs/worker-task.md",
+            "--owns", "src/calc/math_logic.py",
+            env_extra=self.env,
+        )
+        self.assertEqual(op.returncode, 0, op.stderr)
+        self.assertIn("cjig brief work worker-task", op.stdout)
+        self.assertIn('invoke_subagent(TypeName="self", Role="cjig Worker: worker-task"', op.stdout)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "open worker-task").returncode, 0)
+
+        wt = (repo / ".cjig" / "worktrees" / "worker-task").resolve()
+        self.assertTrue(wt.is_dir())
+
+        # 2. Freshly opened job `cjig next` points to dispatching the worker subagent
+        nxt_open = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", "worker-task", env_extra=self.env)
+        self.assertEqual(nxt_open.returncode, 0, nxt_open.stderr)
+        self.assertIn("next = work", nxt_open.stdout)
+        self.assertIn("worker subagent", nxt_open.stdout)
+        self.assertIn("cjig brief work worker-task", nxt_open.stdout)
+
+        # 3. `cjig brief work|review|investigate` emit self-contained subagent prompts (and refuse unknown jobs)
+        br_work = run_cmd(repo, sys.executable, str(CJIG_BIN), "brief", "work", "worker-task", env_extra=self.env)
+        self.assertEqual(br_work.returncode, 0, br_work.stderr)
+        self.assertIn("Worker subagent for job 'worker-task'", br_work.stdout)
+        self.assertIn(str(wt), br_work.stdout)
+        self.assertIn("never modify files in the trunk checkout", br_work.stdout)
+        self.assertIn("never self-review", br_work.stdout)
+        self.assertIn("separate fresh-context review", br_work.stdout)
+
+        br_rev = run_cmd(repo, sys.executable, str(CJIG_BIN), "brief", "review", "worker-task", env_extra=self.env)
+        self.assertEqual(br_rev.returncode, 0, br_rev.stderr)
+        self.assertIn("Fresh-context adversarial reviewer subagent for job 'worker-task'", br_rev.stdout)
+        self.assertIn("separate, fresh-context reviewer subagent", br_rev.stdout)
+        self.assertIn("git diff main...HEAD", br_rev.stdout)
+        self.assertIn(".cjig/specs/worker-task.md", br_rev.stdout)
+        self.assertIn("AGENTS.md", br_rev.stdout)
+        self.assertIn(".cjig/rules/", br_rev.stdout)
+
+        br_inv = run_cmd(repo, sys.executable, str(CJIG_BIN), "brief", "investigate", "worker-task", env_extra=self.env)
+        self.assertEqual(br_inv.returncode, 0, br_inv.stderr)
+        self.assertIn("Investigator subagent for job 'worker-task'", br_inv.stdout)
+        self.assertIn(str(wt), br_inv.stdout)
+        self.assertIn("Bug-for: worker-task", br_inv.stdout)
+
+        br_missing = run_cmd(repo, sys.executable, str(CJIG_BIN), "brief", "work", "no-such-job", env_extra=self.env)
+        self.assertEqual(br_missing.returncode, 2)
+        self.assertIn("no open job 'no-such-job'", br_missing.stderr)
+
+        # 4. Uncommitted edits at commits_ahead == 0 still report `next = work` (never premature `review-work`)
+        (wt / "src" / "calc" / "math_logic.py").write_text(
+            "SCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        nxt_dirty = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", "worker-task", env_extra=self.env)
+        self.assertEqual(nxt_dirty.returncode, 0, nxt_dirty.stderr)
+        self.assertIn("next = work", nxt_dirty.stdout)
+        self.assertIn("uncommitted edits in worktree", nxt_dirty.stdout)
+        self.assertNotIn("review-work", nxt_dirty.stdout)
+
+        # 5. After worker commits code, `cjig next` hints fresh reviewer subagent; after blocking finding, hints worker subagent
+        run_cmd(wt, "git", "add", "src/calc/math_logic.py")
+        self.assertEqual(run_cmd(wt, "git", "commit", "-m", "implement mul").returncode, 0)
+
+        nxt_rev = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", "worker-task", env_extra=self.env)
+        self.assertEqual(nxt_rev.returncode, 0, nxt_rev.stderr)
+        self.assertIn("next = review-work", nxt_rev.stdout)
+        self.assertIn("fresh reviewer subagent", nxt_rev.stdout)
+        self.assertIn("cjig brief review worker-task", nxt_rev.stdout)
+
+        rev_block = run_cmd(
+            wt, sys.executable, str(CJIG_BIN), "reviewed",
+            "--blocking", "1", "--ran", "reviewer-model",
+            env_extra=self.env,
+        )
+        self.assertEqual(rev_block.returncode, 0, rev_block.stderr)
+
+        nxt_fix = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", "worker-task", env_extra=self.env)
+        self.assertEqual(nxt_fix.returncode, 0, nxt_fix.stderr)
+        self.assertIn("next = fix", nxt_fix.stdout)
+        self.assertIn("worker subagent", nxt_fix.stdout)
+
+        # 5. Plugin skill, template, and repo rule parity
+        tpl_wf = (TEMPLATE_DIR / "cjig" / "rules" / "rules-workflow.md").read_text(encoding="utf-8")
+        repo_wf = (REPO_ROOT / ".cjig" / "rules" / "rules-workflow.md").read_text(encoding="utf-8")
+        self.assertEqual(tpl_wf, repo_wf)
+        self.assertIn("Worker subagent", tpl_wf)
+        self.assertIn("fresh-context reviewer", tpl_wf)
+
+        hub_skill = (REPO_ROOT / "plugin" / "skills" / "cjig-hub" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('invoke_subagent(TypeName="self", Role="cjig Worker: <job>", Prompt=<brief>)', hub_skill)
+        self.assertIn('invoke_subagent(TypeName="self", Role="cjig Reviewer: <job>", Prompt=<brief>)', hub_skill)
+        self.assertIn("send_message", hub_skill)
+
+        worker_skill = (REPO_ROOT / "plugin" / "skills" / "cjig-worker" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("worker subagent", worker_skill)
+        self.assertIn("never self-review", worker_skill)
+
+        reviewer_skill = (REPO_ROOT / "plugin" / "skills" / "cjig-reviewer" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("separate, fresh-context reviewer subagent", reviewer_skill)
+
+        tpl_agents = (TEMPLATE_DIR / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("dedicated worker subagent", tpl_agents)
+        self.assertIn("separate fresh-context reviewer subagent", tpl_agents)
+        self.assertLessEqual(len(tpl_agents.splitlines()), 40)
+
     def test_repos_feedback_and_bidirectional_staging(self) -> None:
         app = self._init_sample_repo("client-app")
         cjig_mock = self._init_sample_repo("carbon-jig")

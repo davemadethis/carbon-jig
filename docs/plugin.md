@@ -17,7 +17,7 @@ The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plu
 
 ## Skills and Seed Templates
 
-`plugin/skills/` exposes ten workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`, `cjig-feedback`, `cjig-fix`, `cjig-repos`, `cjig-stage`) and five embedded/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`) via progressive disclosure without copying skill files into target repositories. Owner-only skills (`cjig-feedback` and `cjig-repos`) carry `disable-model-invocation: true`. `plugin/templates/` holds `plugin/templates/AGENTS.md`, rulesets, check scripts, `.cjig/worktrees/.gitignore`, and `elf_ksf_check.py`.
+`plugin/skills/` exposes ten workflow skills (`cjig-init`, `cjig-hub`, `cjig-worker`, `cjig-reviewer`, `cjig-investigator`, `cjig-hardware`, `cjig-feedback`, `cjig-fix`, `cjig-repos`, `cjig-stage`) and five embedded/platform skills (`firmware-esp-idf`, `firmware-zephyr`, `firmware-c-seam`, `firmware-elf-ksf`, `firmware-drivers-boot`) via progressive disclosure without copying skill files into target repositories. `cjig-hub`, `cjig-worker`, and `cjig-reviewer` enforce isolated subagent dispatch: opened jobs execute exclusively in dedicated worker subagents inside `.cjig/worktrees/<job>`, and reviews execute in separate fresh-context reviewer subagents. Owner-only skills (`cjig-feedback` and `cjig-repos`) carry `disable-model-invocation: true`. `plugin/templates/` holds `plugin/templates/AGENTS.md`, rulesets, check scripts, `.cjig/worktrees/.gitignore`, and `elf_ksf_check.py`.
 
 ## Talks to
 

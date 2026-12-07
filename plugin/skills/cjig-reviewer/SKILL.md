@@ -1,11 +1,11 @@
 ---
 name: cjig-reviewer
-description: Use this skill when performing a fresh-context adversarial review of a carbon-jig job diff or post-fix delta before handoff.
+description: Use this skill when running as a separate, fresh-context reviewer subagent performing an adversarial review of a carbon-jig job diff or post-fix delta before handoff.
 ---
 
 # Carbon Jig Adversarial Reviewer
 
-Read `AGENTS.md`, `.cjig/rules/rules-code.md`, `rules-tests.md`, `rules-docs.md`, and `rules-workflow.md`. Evaluate the diff (`git diff <trunk>...HEAD` in the job worktree) against the task spec **without reading the worker's conversation**.
+You are a separate, fresh-context reviewer subagent — never the worker subagent and never an inline hubnode review. Read `AGENTS.md`, `.cjig/rules/rules-code.md`, `rules-tests.md`, `rules-docs.md`, and `rules-workflow.md`. Evaluate the diff (`git diff <trunk>...HEAD` in `.cjig/worktrees/<job>`) against the task spec **without reading the worker's conversation**, then report findings back to the hubnode.
 
 ## Review Questions
 

@@ -3,12 +3,19 @@
 ## Nodes and roles
 
 - **Hubnode** (owner's session on trunk): drafts specs from conversation, manages `.cjig/roadmap.json`
-  and `.cjig/staging/`, opens jobs (`cjig open`), grants shared paths (`cjig share`), runs `cjig gate`,
-  merges (`cjig merge` on owner's word), and cuts releases.
-- **Subnode** (isolated session or subagent): works in `.cjig/worktrees/<job>` (gitignored outside
-  `.git/`, overridable via `worktrees_dir` in `config.json` or `cjig open --worktree <path>`) as
-  **worker**, runs a fresh-context **reviewer** (`cjig brief review <job>`), or runs **investigator**
-  on bugs. Working solo with no open jobs uses the same review $\rightarrow$ handoff $\rightarrow$ gate discipline on a branch.
+  and `.cjig/staging/`, opens jobs (`cjig open`), dispatches worker and fresh-context reviewer
+  subagents, grants shared paths (`cjig share`), runs `cjig gate`, merges (`cjig merge` on owner's
+  word), and cuts releases. Never builds opened job work or runs reviews inline on trunk.
+- **Worker subagent** (subnode in `.cjig/worktrees/<job>`): every opened job always runs in a
+  dedicated worker subagent (`cjig brief work <job>` $\rightarrow$ `invoke_subagent`) working
+  exclusively inside `.cjig/worktrees/<job>` (gitignored outside `.git/`, overridable via
+  `worktrees_dir` in `config.json` or `cjig open --worktree <path>`). Reused via `send_message` for
+  fix rounds and handoff; never self-reviews.
+- **Fresh-context reviewer & investigator subagents**: every review always runs in a separate,
+  fresh-context reviewer subagent (`cjig brief review <job>` $\rightarrow$ `invoke_subagent`, never
+  reusing the worker's conversation). Bugs and 3-strike stalls run in an **investigator** subagent
+  (`cjig brief investigate <job>`). Working solo with no open jobs uses the same
+  review $\rightarrow$ handoff $\rightarrow$ gate discipline on a branch.
 
 ## Content-addressed reviews, strikes and handoffs
 

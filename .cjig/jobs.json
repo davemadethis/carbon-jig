@@ -1,1 +1,17 @@
-{}
+{
+  "runtime-under-dot-cjig": {
+    "spec": ".cjig/specs/runtime-under-dot-cjig.md",
+    "state": "building",
+    "owns": [
+      "src/cjig/**",
+      ".cjig/cjig.py",
+      "plugin/**",
+      ".cjig/rules/rules-tests.md",
+      "docs/**",
+      "tests/smoke.py"
+    ],
+    "shares": [],
+    "after": [],
+    "reserved": {}
+  }
+}

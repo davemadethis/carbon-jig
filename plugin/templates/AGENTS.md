@@ -20,7 +20,8 @@ Risk: R0 — personal prototype, single user. Optimize for speed and clarity, no
 - Task bigger than a one-sentence diff → write `.cjig/specs/<task>.md` first. Plan before editing.
 - Read `python3 .cjig/cjig.py reading-list <files>` before editing unfamiliar systems; update touched `docs/` pages before handoff.
 - Commit often; git hooks run trunk's `.cjig/cjig.py`. Never `--no-verify`.
-- Mergeable chunk → `cjig check` passes → fresh-context review (`cjig brief review <job>`) → `cjig reviewed` → `cjig handoff` (note-only commit) → `cjig gate` → `cjig merge` (on owner's word).
+- Opened jobs always run in a dedicated worker subagent (`cjig brief work <job>`) inside `.cjig/worktrees/<job>` — never inline on trunk.
+- Mergeable chunk → `cjig check` passes → separate fresh-context reviewer subagent (`cjig brief review <job>`) → `cjig reviewed` → `cjig handoff` (note-only commit) → `cjig gate` → `cjig merge` (on owner's word).
 - Bug reported by owner or 3rd code-blocking review strike → `/cjig-investigator` before editing (`≤3` whys, `[seen]`/`[assumed]`, sibling path).
 
 ## Code & Tests

@@ -415,6 +415,10 @@ def cmd_open(args: argparse.Namespace) -> int:
     if reserved:
         print(f"  reserved: {reserved}")
     print(f"Commit .cjig/jobs.json on {trunk} so trunk hooks enforce ownership.")
+    print(
+        f"Next: generate worker brief (`cjig brief work {name}`) and dispatch a worker subagent "
+        f'via invoke_subagent(TypeName="self", Role="cjig Worker: {name}", Prompt=<brief>).'
+    )
     return 0
 
 
@@ -998,17 +1002,31 @@ def cmd_next(args: argparse.Namespace) -> int:
             strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
             matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
             note = _newest_handoff_note(repo, jname)
+            ahead_p = run_git(repo, "rev-list", "--count", f"{trunk}..HEAD")
+            commits_ahead = int(ahead_p.stdout.strip() or "0") if ahead_p.returncode == 0 else 0
+            wt_dirty = bool(run_git(repo, "status", "--porcelain").stdout.strip())
             if strikes >= 3:
-                print(f"{jname}: next = investigate (3 code strikes -> run /cjig-investigator, new session)")
+                print(
+                    f"{jname}: next = investigate (3 code strikes -> dispatch fresh investigator subagent "
+                    f"via `cjig brief investigate {jname}`)"
+                )
+            elif commits_ahead == 0 and not wt_dirty and not recs:
+                print(f"{jname}: next = work (dispatch worker subagent via `cjig brief work {jname}`)")
             elif not matching:
                 step = "review-change" if recs else "review-work"
-                print(f"{jname}: next = {step} (fresh reviewer session; hunk={hunk_hash})")
+                print(
+                    f"{jname}: next = {step} (dispatch fresh reviewer subagent via `cjig brief review {jname}`; "
+                    f"hunk={hunk_hash})"
+                )
             elif int(matching[-1].get("blocking", 0)) > 0:
-                print(f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> worker session)")
+                print(
+                    f"{jname}: next = fix ({matching[-1]['blocking']} blocking finding(s) -> "
+                    f"worker subagent via send_message or `cjig brief work {jname}`)"
+                )
             elif int(matching[-1].get("evidence", 0)) > 0 and not matching[-1].get("evidence_cleared"):
                 print(f"{jname}: next = supply evidence or owner ruling (cjig ruled {jname} '<words>'; 0 strikes)")
             elif not note or note[1].get("Code-Hunk-Hash") != hunk_hash:
-                print(f"{jname}: next = handoff (cjig handoff --spec {jcfg.get('spec')})")
+                print(f"{jname}: next = handoff (worker subagent: cjig handoff --spec {jcfg.get('spec')})")
             else:
                 print(f"{jname}: next = gate (hubnode: cjig gate {jname})")
         return 0
@@ -1041,21 +1059,27 @@ def cmd_brief(args: argparse.Namespace) -> int:
     wt = job_worktree_path(main_top, common, job, jobs, config)
     if args.role == "review":
         print(
-            f"Fresh-context adversarial review for job '{job}' in worktree {wt}.\n"
+            f"Fresh-context adversarial reviewer subagent for job '{job}' in worktree {wt}.\n"
+            f"You are a separate, fresh-context reviewer subagent (never the worker). "
             f"Read ONLY: git diff {trunk}...HEAD in {wt}, spec '{jcfg.get('spec')}', AGENTS.md, and .cjig/rules/.\n"
             f"Separate real code/spec defects (--blocking / --should-fix / --optional) from missing note/evidence items (--evidence, 0 strikes).\n"
-            f"Rerun no check already shown passing for this commit."
+            f"Rerun no check already shown passing for this commit, and report findings back to the hubnode."
         )
     elif args.role == "work":
         print(
-            f"Worker session for job '{job}' in worktree {wt}.\n"
+            f"Worker subagent for job '{job}' in worktree {wt}.\n"
             f"Spec: {jcfg.get('spec')} | owns: {jcfg.get('owns')} | shares: {jcfg.get('shares')}\n"
-            f"Read AGENTS.md and `cjig reading-list` for your touched files, run `cjig check` while building, then request review and run `cjig handoff`."
+            f"Operate exclusively inside {wt} and never modify files in the trunk checkout ({main_top}).\n"
+            f"Read AGENTS.md and `cjig reading-list` for your touched files, run `cjig check` while building, "
+            f"commit clean changes on branch '{job}', and report back to the hubnode for a separate fresh-context review "
+            f"(never self-review; run `cjig handoff` only after review clears)."
         )
     else:
         print(
-            f"Investigator session for job '{job}' in worktree {wt}.\n"
-            f"Ask why <=3 times, tag every given [seen] or [assumed], check one layer up for a working sibling path, and write a spec carrying 'Bug-for: {job}'."
+            f"Investigator subagent for job '{job}' in worktree {wt}.\n"
+            f"Operate inside {wt} without touching trunk ({main_top}). "
+            f"Ask why <=3 times, tag every given [seen] or [assumed], check one layer up for a working sibling path, "
+            f"and write a spec carrying 'Bug-for: {job}'."
         )
     return 0
 

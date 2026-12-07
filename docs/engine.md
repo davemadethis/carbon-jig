@@ -16,7 +16,7 @@ The `cjig` engine (`src/cjig/`, compiled by `scripts/build_cjig.py` into `.cjig/
 
 ## Workflow and Queue
 
-`src/cjig/workflow.py` drives `init`, `repos`, `staging`, `feedback`, `roadmap`, `open`, `share`, `catch-up`, `queue`, `check`, `reviewed`, `ruled`, `handoff`, `gate`, `merge`, `status`, `next`, and `brief`. `cjig queue` coordinates machine-wide OS `flock` slots and exports `CJIG_QUEUE_WIDTH`.
+`src/cjig/workflow.py` drives `init`, `repos`, `staging`, `feedback`, `roadmap`, `open`, `share`, `catch-up`, `queue`, `check`, `reviewed`, `ruled`, `handoff`, `gate`, `merge`, `status`, `next`, and `brief`. `open`, `brief` (`work`, `review`, `investigate`), and `next` emit self-contained dispatch prompts and next-step hints binding opened jobs to dedicated worker subagents inside `.cjig/worktrees/<job>` and reviews to separate fresh-context reviewer subagents. `cjig queue` coordinates machine-wide OS `flock` slots and exports `CJIG_QUEUE_WIDTH`.
 
 ## Talks to
 

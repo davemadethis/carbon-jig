@@ -1,0 +1,1279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Carbon Jig Decisions</title>
+<style>
+  :root {
+    --bg-primary: var(--color-background-primary, #18181b);
+    --bg-secondary: var(--color-background-secondary, #222226);
+    --bg-tertiary: var(--color-background-tertiary, #2c2c31);
+    --bg-info: var(--color-background-info, rgba(59, 130, 246, 0.12));
+    --bg-success: var(--color-background-success, rgba(16, 185, 129, 0.14));
+    --bg-warning: var(--color-background-warning, rgba(245, 158, 11, 0.14));
+    --bg-danger: var(--color-background-danger, rgba(239, 68, 68, 0.14));
+    --fg-primary: var(--color-text-primary, #f4f4f5);
+    --fg-secondary: var(--color-text-secondary, #a1a1aa);
+    --fg-tertiary: var(--color-text-tertiary, #71717a);
+    --fg-info: var(--color-text-info, #60a5fa);
+    --fg-success: var(--color-text-success, #34d399);
+    --fg-warning: var(--color-text-warning, #fbbf24);
+    --fg-danger: var(--color-text-danger, #f87171);
+    --border-primary: var(--color-border-primary, #34343a);
+    --border-secondary: var(--color-border-secondary, #27272c);
+    --border-info: var(--color-border-info, #3b82f6);
+    --border-success: var(--color-border-success, #10b981);
+    --border-warning: var(--color-border-warning, #f59e0b);
+    --border-danger: var(--color-border-danger, #ef4444);
+    --font-ui: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  }
+
+  html.light {
+    --bg-primary: var(--color-background-primary, #ffffff);
+    --bg-secondary: var(--color-background-secondary, #f8fafc);
+    --bg-tertiary: var(--color-background-tertiary, #f1f5f9);
+    --bg-info: var(--color-background-info, #eff6ff);
+    --bg-success: var(--color-background-success, #ecfdf5);
+    --bg-warning: var(--color-background-warning, #fffbeb);
+    --bg-danger: var(--color-background-danger, #fef2f2);
+    --fg-primary: var(--color-text-primary, #0f172a);
+    --fg-secondary: var(--color-text-secondary, #475569);
+    --fg-tertiary: var(--color-text-tertiary, #64748b);
+    --fg-info: var(--color-text-info, #1d4ed8);
+    --fg-success: var(--color-text-success, #047857);
+    --fg-warning: var(--color-text-warning, #b45309);
+    --fg-danger: var(--color-text-danger, #b91c1c);
+    --border-primary: var(--color-border-primary, #cbd5e1);
+    --border-secondary: var(--color-border-secondary, #e2e8f0);
+    --border-info: var(--color-border-info, #3b82f6);
+    --border-success: var(--color-border-success, #10b981);
+    --border-warning: var(--color-border-warning, #f59e0b);
+    --border-danger: var(--color-border-danger, #ef4444);
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-primary);
+    color: var(--fg-primary);
+    font-family: var(--font-ui);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  #app-root {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .panel-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-secondary);
+  }
+
+  .panel-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .brand-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--border-info);
+    flex-shrink: 0;
+  }
+
+  .panel-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .tally-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border-primary);
+    background: var(--bg-secondary);
+    color: var(--fg-secondary);
+    white-space: nowrap;
+  }
+
+  .badge.info {
+    background: var(--bg-info);
+    color: var(--fg-info);
+    border-color: var(--border-info);
+  }
+
+  .badge.success {
+    background: var(--bg-success);
+    color: var(--fg-success);
+    border-color: var(--border-success);
+  }
+
+  .badge.warning {
+    background: var(--bg-warning);
+    color: var(--fg-warning);
+    border-color: var(--border-warning);
+  }
+
+  .section-heading {
+    margin: 2px 0 0 0;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--fg-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .items-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .item-card {
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    transition: border-color 0.12s ease;
+  }
+
+  .item-card.state-option,
+  .item-card.state-other {
+    border-color: var(--border-success);
+  }
+
+  .item-card.state-elaborate {
+    border-color: var(--border-info);
+  }
+
+  .item-card.state-hold {
+    border-color: var(--border-warning);
+  }
+
+  .item-card.has-error {
+    border-color: var(--border-danger);
+  }
+
+  .item-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .item-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--fg-primary);
+  }
+
+  .item-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .item-summary {
+    margin: 0;
+    color: var(--fg-secondary);
+    font-size: 12.5px;
+  }
+
+  .context-box {
+    border-left: 3px solid var(--border-info);
+    background: var(--bg-info);
+    border-radius: 0 6px 6px 0;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .context-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--fg-info);
+  }
+
+  .context-body {
+    font-size: 12.5px;
+    color: var(--fg-primary);
+    white-space: pre-wrap;
+  }
+
+  .options-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .opt-btn {
+    appearance: none;
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    border: 1px solid var(--border-primary);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--fg-primary);
+    padding: 7px 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-family: inherit;
+    font-size: 12.5px;
+    transition: border-color 0.1s ease, background 0.1s ease;
+  }
+
+  .opt-btn:hover {
+    border-color: var(--fg-secondary);
+    background: var(--bg-tertiary);
+  }
+
+  .opt-btn.selected {
+    border-color: var(--border-success);
+    background: var(--bg-success);
+  }
+
+  .opt-indicator {
+    width: 14px;
+    height: 14px;
+    margin-top: 2px;
+    border-radius: 999px;
+    border: 1.5px solid var(--fg-tertiary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .opt-indicator.multi {
+    border-radius: 3px;
+  }
+
+  .opt-btn.selected .opt-indicator {
+    border-color: var(--fg-success);
+    background: var(--fg-success);
+  }
+
+  .opt-btn.selected .opt-indicator::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-primary);
+  }
+
+  .opt-content {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .opt-label-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-weight: 500;
+  }
+
+  .rec-tag {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-info);
+    color: var(--fg-info);
+  }
+
+  .opt-desc {
+    font-size: 11.5px;
+    color: var(--fg-secondary);
+  }
+
+  .meta-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-secondary);
+  }
+
+  .meta-btn {
+    appearance: none;
+    cursor: pointer;
+    border: 1px solid var(--border-primary);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--fg-secondary);
+    padding: 5px 10px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.1s ease;
+  }
+
+  .meta-btn:hover {
+    color: var(--fg-primary);
+    border-color: var(--fg-secondary);
+    background: var(--bg-tertiary);
+  }
+
+  .meta-btn.active-elaborate {
+    background: var(--bg-info);
+    color: var(--fg-info);
+    border-color: var(--border-info);
+  }
+
+  .meta-btn.active-hold {
+    background: var(--bg-warning);
+    color: var(--fg-warning);
+    border-color: var(--border-warning);
+  }
+
+  .meta-btn.active-other {
+    background: var(--bg-success);
+    color: var(--fg-success);
+    border-color: var(--border-success);
+  }
+
+  .input-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .other-textarea,
+  .elaborate-input {
+    width: 100%;
+    border: 1px solid var(--border-primary);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--fg-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    padding: 7px 9px;
+    resize: vertical;
+  }
+
+  .other-textarea {
+    min-height: 60px;
+  }
+
+  .other-textarea:focus,
+  .elaborate-input:focus {
+    outline: none;
+    border-color: var(--border-info);
+  }
+
+  .error-banner {
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-danger);
+    background: var(--bg-danger);
+    color: var(--fg-danger);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .submitted-banner {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-success);
+    background: var(--bg-success);
+    color: var(--fg-primary);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .footer-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-secondary);
+  }
+
+  .footer-hint {
+    font-size: 11.5px;
+    color: var(--fg-secondary);
+  }
+
+  .footer-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .secondary-btn,
+  .primary-btn {
+    appearance: none;
+    cursor: pointer;
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .secondary-btn {
+    border: 1px solid var(--border-primary);
+    background: var(--bg-secondary);
+    color: var(--fg-primary);
+  }
+
+  .secondary-btn:hover {
+    background: var(--bg-tertiary);
+  }
+
+  .primary-btn {
+    border: 1px solid var(--border-info);
+    background: #2563eb;
+    color: #ffffff;
+  }
+
+  .primary-btn:hover {
+    background: #1d4ed8;
+  }
+
+  .primary-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .empty-box {
+    padding: 14px;
+    border: 1px dashed var(--border-primary);
+    border-radius: 8px;
+    color: var(--fg-secondary);
+    text-align: center;
+    font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+<div id="app-root">
+  <div class="empty-box">Loading Carbon Jig decision panel...</div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const PROTOCOL_VERSION = "2026-01-26";
+  const RPC_TIMEOUT_MS = 8000;
+  let nextRpcId = 1;
+  const pendingRpc = new Map();
+  let initialized = false;
+  let hostCapabilities = {};
+  let localDirty = false;
+  let state = {
+    panelId: "",
+    deckId: "default",
+    title: "Decisions & Paths Forward",
+    items: [],
+    heldItems: [],
+    draft: {},
+    submitted: false,
+    submitting: false,
+    errorMsg: "",
+    errorItemId: "",
+    fallbackCopyText: "",
+  };
+  let saveTimer = null;
+
+  function canCallServerTools() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.serverTools);
+  }
+
+  function canSendMessage() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.message);
+  }
+
+  function canUpdateModelContext() {
+    return initialized && Boolean(hostCapabilities && hostCapabilities.updateModelContext);
+  }
+
+  function postToHost(payload) {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage(payload, "*");
+    }
+  }
+
+  function rpcRequest(method, params, timeoutMs) {
+    if (!window.parent || window.parent === window) {
+      return Promise.reject(new Error("No MCP App host window"));
+    }
+    const id = nextRpcId++;
+    const waitMs = timeoutMs || RPC_TIMEOUT_MS;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingRpc.has(id)) {
+          pendingRpc.delete(id);
+          reject(new Error(`RPC timeout: ${method}`));
+        }
+      }, waitMs);
+      pendingRpc.set(id, { resolve, reject, timer });
+      postToHost({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  function rpcNotify(method, params) {
+    postToHost({ jsonrpc: "2.0", method, params: params || {} });
+  }
+
+  function slugifyId(raw, fallback) {
+    const slug = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    return slug || fallback;
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") return;
+    if (ctx.theme === "light") {
+      document.documentElement.classList.add("light");
+      document.documentElement.classList.remove("dark");
+    } else if (ctx.theme === "dark") {
+      document.documentElement.classList.add("dark");
+      document.documentElement.classList.remove("light");
+    }
+    const vars = ctx.styles && ctx.styles.variables;
+    if (vars && typeof vars === "object") {
+      for (const [k, v] of Object.entries(vars)) {
+        if (typeof k === "string" && k.startsWith("--") && typeof v === "string") {
+          document.documentElement.style.setProperty(k, v);
+        }
+      }
+    }
+  }
+
+  function normalizeClientItem(raw, idx, isHeld) {
+    const title = String((raw && (raw.title || raw.question)) || `Item ${idx}`).trim() || `Item ${idx}`;
+    const rawId = String((raw && raw.id) || "").trim();
+    const id = rawId || slugifyId(title.slice(0, 48), `item-${idx}`);
+    const seenOptIds = new Set();
+    const opts = [];
+    if (Array.isArray(raw && raw.options)) {
+      raw.options.forEach((o, i) => {
+        let label = "";
+        let baseId = "";
+        let description = "";
+        let recommended = false;
+        if (typeof o === "string") {
+          label = o.trim();
+          if (!label) return;
+          baseId = slugifyId(label, `opt-${i + 1}`);
+        } else if (o && typeof o === "object") {
+          label = String(o.label || o.id || `Option ${i + 1}`).trim();
+          baseId = String(o.id || "").trim() || slugifyId(label, `opt-${i + 1}`);
+          description = String(o.description || "").trim();
+          recommended = Boolean(o.recommended);
+        } else {
+          return;
+        }
+        let oid = baseId;
+        let sfx = 2;
+        while (seenOptIds.has(oid)) {
+          oid = `${baseId}-${sfx}`;
+          sfx++;
+        }
+        seenOptIds.add(oid);
+        opts.push({ id: oid, label, description, recommended });
+      });
+    }
+    return {
+      id,
+      title,
+      summary: String((raw && raw.summary) || ""),
+      context: String((raw && (raw.context || raw.background)) || ""),
+      elaborated: Boolean((raw && raw.elaborated) || (raw && (raw.context || raw.background))),
+      elaborationRound: Number((raw && (raw.elaborationRound || raw.elaboration_round)) || 0),
+      held: Boolean(isHeld),
+      multiSelect: Boolean(raw && (raw.multiSelect || raw.multi_select)),
+      options: opts,
+    };
+  }
+
+  function ensureDraftEntries() {
+    const nextDraft = Object.assign({}, state.draft || {});
+    for (const it of state.items) {
+      if (!nextDraft[it.id]) {
+        nextDraft[it.id] = { mode: "", selected: [], otherText: "", elaborateNote: "" };
+      }
+    }
+    for (const hit of state.heldItems) {
+      if (!nextDraft[hit.id]) {
+        nextDraft[hit.id] = { mode: "hold", selected: [], otherText: "", elaborateNote: "" };
+      }
+    }
+    state.draft = nextDraft;
+  }
+
+  function hydratePanelState(deckId, panelId) {
+    if (!canCallServerTools()) return;
+    if (!panelId || panelId === "panel-live" || panelId === "panel-empty") return;
+    rpcRequest("tools/call", {
+      name: "get_decision_panel_state",
+      arguments: { deck_id: deckId, panel_id: panelId },
+    })
+      .then((res) => {
+        const sc = res && res.structuredContent;
+        if (!sc || !sc.found) return;
+        if (state.panelId !== panelId || localDirty) return;
+        if (sc.draft && typeof sc.draft === "object") {
+          state.draft = JSON.parse(JSON.stringify(sc.draft));
+        }
+        state.submitted = Boolean(sc.submitted);
+        ensureDraftEntries();
+        render();
+      })
+      .catch(() => {});
+  }
+
+  function loadStructuredPayload(sc) {
+    if (!sc || typeof sc !== "object") return;
+    localDirty = false;
+    state.panelId = String(sc.panelId || state.panelId || "panel-live");
+    state.deckId = String(sc.deckId || sc.deck_id || "default");
+    state.title = String(sc.title || "Decisions & Paths Forward");
+    state.items = Array.isArray(sc.items)
+      ? sc.items.map((it, idx) => normalizeClientItem(it, idx + 1, false))
+      : [];
+    state.heldItems = Array.isArray(sc.heldItems || sc.held_items)
+      ? (sc.heldItems || sc.held_items).map((it, idx) => normalizeClientItem(it, idx + 1, true))
+      : [];
+    if (sc.draft && typeof sc.draft === "object") {
+      state.draft = JSON.parse(JSON.stringify(sc.draft));
+    }
+    state.submitted = Boolean(sc.submitted);
+    state.errorMsg = "";
+    state.errorItemId = "";
+    ensureDraftEntries();
+    render();
+    if (sc.panelId) {
+      hydratePanelState(state.deckId, state.panelId);
+    }
+  }
+
+  function scheduleDraftSave(extraArgs) {
+    if (!state.panelId || state.panelId === "panel-live") return;
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      if (!canCallServerTools()) return;
+      rpcRequest("tools/call", {
+        name: "save_decision_draft",
+        arguments: Object.assign(
+          {
+            deck_id: state.deckId,
+            panel_id: state.panelId,
+            draft: state.draft,
+          },
+          extraArgs || {}
+        ),
+      }).catch(() => {});
+    }, 220);
+  }
+
+  function getItemChoice(itemId, isHeld) {
+    if (!state.draft[itemId]) {
+      state.draft[itemId] = {
+        mode: isHeld ? "hold" : "",
+        selected: [],
+        otherText: "",
+        elaborateNote: "",
+      };
+    }
+    return state.draft[itemId];
+  }
+
+  function selectOption(item, optId) {
+    localDirty = true;
+    const ch = getItemChoice(item.id, item.held);
+    if (item.multiSelect) {
+      const cur = new Set(ch.mode === "option" ? ch.selected : []);
+      if (cur.has(optId)) {
+        cur.delete(optId);
+      } else {
+        cur.add(optId);
+      }
+      ch.selected = Array.from(cur);
+      ch.mode = ch.selected.length > 0 ? "option" : (item.held ? "hold" : "");
+    } else {
+      if (ch.mode === "option" && ch.selected.length === 1 && ch.selected[0] === optId) {
+        ch.selected = [];
+        ch.mode = item.held ? "hold" : "";
+      } else {
+        ch.mode = "option";
+        ch.selected = [optId];
+      }
+    }
+    state.errorMsg = "";
+    state.errorItemId = "";
+    scheduleDraftSave();
+    render();
+  }
+
+  function selectMeta(item, mode) {
+    localDirty = true;
+    const ch = getItemChoice(item.id, item.held);
+    if (ch.mode === mode && !(item.held && mode === "hold")) {
+      ch.mode = item.held ? "hold" : "";
+    } else {
+      ch.mode = mode;
+      if (mode !== "option") {
+        ch.selected = [];
+      }
+    }
+    state.errorMsg = "";
+    state.errorItemId = "";
+    scheduleDraftSave();
+    render();
+    if (ch.mode === "other") {
+      const ta = document.getElementById(`other-input-${item.id}`);
+      if (ta) ta.focus();
+    } else if (ch.mode === "elaborate") {
+      const elIn = document.getElementById(`elab-input-${item.id}`);
+      if (elIn) elIn.focus();
+    }
+  }
+
+  function holdRemaining() {
+    localDirty = true;
+    for (const it of state.items) {
+      const ch = getItemChoice(it.id, false);
+      if (!ch.mode) {
+        ch.mode = "hold";
+        ch.selected = [];
+      }
+    }
+    state.errorMsg = "";
+    state.errorItemId = "";
+    scheduleDraftSave();
+    render();
+  }
+
+  function computeCounts() {
+    let answered = 0;
+    let elaborate = 0;
+    let held = 0;
+    let pending = 0;
+    const all = [...state.items, ...state.heldItems];
+    for (const it of all) {
+      const ch = getItemChoice(it.id, it.held);
+      if (ch.mode === "option" || ch.mode === "other") answered++;
+      else if (ch.mode === "elaborate") elaborate++;
+      else if (ch.mode === "hold") held++;
+      else pending++;
+    }
+    return { answered, elaborate, held, pending, total: all.length };
+  }
+
+  function buildLocalFallbackMessage(decisions) {
+    const all = [...state.items, ...state.heldItems];
+    const ans = [];
+    const elab = [];
+    const hld = [];
+    for (const it of all) {
+      const ch = decisions[it.id];
+      if (!ch) continue;
+      const optMap = new Map(it.options.map((o) => [o.id, o.label]));
+      if (ch.mode === "option") {
+        const labels = (ch.selected || []).map((id) => optMap.get(id) || id);
+        ans.push(`- **[${it.id}] ${it.title}:** ${labels.join(", ")}`);
+      } else if (ch.mode === "other") {
+        ans.push(`- **[${it.id}] ${it.title}** *(Other)*: ${ch.otherText.trim()}`);
+      } else if (ch.mode === "elaborate") {
+        const sfx = ch.elaborateNote && ch.elaborateNote.trim() ? ` — focus: ${ch.elaborateNote.trim()}` : "";
+        elab.push(`- **[${it.id}] ${it.title}**${sfx}`);
+      } else if (ch.mode === "hold") {
+        hld.push(`- **[${it.id}] ${it.title}**`);
+      }
+    }
+    const parts = [`Decisions submitted (\`deck: ${state.deckId}\`):`];
+    if (ans.length) parts.push(`\n### Answered (act on these right away; omit from the next panel)\n${ans.join("\n")}`);
+    if (elab.length) parts.push(`\n### Elaborate Next Turn (re-present in \`present_decisions\` with deeper \`context\` & background, keeping all options + Elaborate / Hold / Other)\n${elab.join("\n")}`);
+    if (hld.length) parts.push(`\n### Held Items (keep in \`held_items\` on the next \`present_decisions\` panel with all options + Elaborate / Hold / Other)\n${hld.join("\n")}`);
+    return parts.join("\n");
+  }
+
+  async function submitAll() {
+    const all = [...state.items, ...state.heldItems];
+    const decisions = {};
+    for (const it of all) {
+      const ch = getItemChoice(it.id, it.held);
+      if (!ch.mode) {
+        state.errorMsg = `Choose an option, Elaborate, Hold, or Other for "${it.title}" (or click "Hold Unselected").`;
+        state.errorItemId = it.id;
+        render();
+        return;
+      }
+      if (ch.mode === "other" && !String(ch.otherText || "").trim()) {
+        state.errorMsg = `Enter your response in the "Other" text box for "${it.title}".`;
+        state.errorItemId = it.id;
+        render();
+        const ta = document.getElementById(`other-input-${it.id}`);
+        if (ta) ta.focus();
+        return;
+      }
+      decisions[it.id] = {
+        mode: ch.mode,
+        selected: Array.isArray(ch.selected) ? ch.selected : [],
+        otherText: String(ch.otherText || ""),
+        elaborateNote: String(ch.elaborateNote || ""),
+      };
+    }
+
+    state.submitting = true;
+    state.errorMsg = "";
+    state.errorItemId = "";
+    render();
+
+    let messageText = buildLocalFallbackMessage(decisions);
+    try {
+      if (canCallServerTools()) {
+        const srvRes = await rpcRequest("tools/call", {
+          name: "submit_decisions",
+          arguments: {
+            deck_id: state.deckId,
+            panel_id: state.panelId,
+            items: state.items,
+            held_items: state.heldItems,
+            decisions,
+          },
+        });
+        if (srvRes && srvRes.isError) {
+          const errTxt = (srvRes.content && srvRes.content[0] && srvRes.content[0].text) || "Validation failed.";
+          state.submitting = false;
+          state.errorMsg = errTxt;
+          render();
+          return;
+        }
+        if (srvRes && srvRes.structuredContent && srvRes.structuredContent.messageText) {
+          messageText = srvRes.structuredContent.messageText;
+        }
+      }
+
+      if (canSendMessage()) {
+        await rpcRequest("ui/message", {
+          role: "user",
+          content: [{ type: "text", text: messageText }],
+        });
+        state.submitted = true;
+        state.submitting = false;
+        state.fallbackCopyText = "";
+        render();
+        return;
+      }
+
+      if (canUpdateModelContext()) {
+        await rpcRequest("ui/update-model-context", {
+          content: [{ type: "text", text: messageText }],
+          structuredContent: { deckId: state.deckId, decisions },
+        });
+      }
+
+      // Surface without chat dispatch (e.g. global full-page view or standalone preview): persist + show copyable summary
+      state.submitted = true;
+      state.submitting = false;
+      state.fallbackCopyText = messageText;
+      render();
+    } catch (err) {
+      state.submitting = false;
+      state.fallbackCopyText = messageText;
+      state.errorMsg = "Could not dispatch message automatically; copy your formatted selections below.";
+      render();
+    }
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderItemCard(item) {
+    const ch = getItemChoice(item.id, item.held);
+    const stateCls = ch.mode ? `state-${ch.mode}` : "";
+    const errCls = state.errorItemId === item.id ? "has-error" : "";
+    const card = el("div", `item-card ${stateCls} ${errCls}`.trim());
+
+    const top = el("div", "item-top");
+    top.appendChild(el("h4", "item-title", item.title));
+
+    const badges = el("div", "item-badges");
+    if (item.elaborated) {
+      const roundLbl = item.elaborationRound > 1 ? `Elaborated · R${item.elaborationRound}` : "Elaborated";
+      badges.appendChild(el("span", "badge info", roundLbl));
+    }
+    if (item.held) {
+      badges.appendChild(el("span", "badge warning", "Held"));
+    }
+    if (ch.mode === "option" || ch.mode === "other") {
+      badges.appendChild(el("span", "badge success", "Answered"));
+    } else if (ch.mode === "elaborate") {
+      badges.appendChild(el("span", "badge info", "Will Elaborate"));
+    } else if (ch.mode === "hold" && !item.held) {
+      badges.appendChild(el("span", "badge warning", "Will Hold"));
+    }
+    top.appendChild(badges);
+    card.appendChild(top);
+
+    if (item.summary) {
+      card.appendChild(el("p", "item-summary", item.summary));
+    }
+
+    if (item.context) {
+      const cbox = el("div", "context-box");
+      cbox.appendChild(el("div", "context-label", "Context & Background"));
+      cbox.appendChild(el("div", "context-body", item.context));
+      card.appendChild(cbox);
+    }
+
+    if (item.options && item.options.length > 0) {
+      const grid = el("div", "options-grid");
+      for (const opt of item.options) {
+        const isSel = ch.mode === "option" && Array.isArray(ch.selected) && ch.selected.includes(opt.id);
+        const btn = el("button", `opt-btn ${isSel ? "selected" : ""}`.trim());
+        btn.type = "button";
+        btn.disabled = state.submitted || state.submitting;
+        btn.addEventListener("click", () => selectOption(item, opt.id));
+
+        const ind = el("span", `opt-indicator ${item.multiSelect ? "multi" : ""}`.trim());
+        btn.appendChild(ind);
+
+        const content = el("div", "opt-content");
+        const lrow = el("div", "opt-label-row");
+        lrow.appendChild(el("span", "", opt.label));
+        if (opt.recommended) {
+          lrow.appendChild(el("span", "rec-tag", "Recommended"));
+        }
+        content.appendChild(lrow);
+        if (opt.description) {
+          content.appendChild(el("div", "opt-desc", opt.description));
+        }
+        btn.appendChild(content);
+        grid.appendChild(btn);
+      }
+      card.appendChild(grid);
+    }
+
+    // Always render Elaborate, Hold, and Other on EVERY item (new, elaborated, or held!)
+    const metaRow = el("div", "meta-actions");
+
+    const elabBtn = el("button", `meta-btn ${ch.mode === "elaborate" ? "active-elaborate" : ""}`.trim(), "Elaborate");
+    elabBtn.type = "button";
+    elabBtn.title = "Request deeper context and background on the next turn";
+    elabBtn.disabled = state.submitted || state.submitting;
+    elabBtn.addEventListener("click", () => selectMeta(item, "elaborate"));
+    metaRow.appendChild(elabBtn);
+
+    const holdBtn = el("button", `meta-btn ${ch.mode === "hold" ? "active-hold" : ""}`.trim(), "Hold");
+    holdBtn.type = "button";
+    holdBtn.title = "Keep in Held Items list for a later turn";
+    holdBtn.disabled = state.submitted || state.submitting;
+    holdBtn.addEventListener("click", () => selectMeta(item, "hold"));
+    metaRow.appendChild(holdBtn);
+
+    const otherBtn = el("button", `meta-btn ${ch.mode === "other" ? "active-other" : ""}`.trim(), "Other");
+    otherBtn.type = "button";
+    otherBtn.title = "Write your own custom answer for this item";
+    otherBtn.disabled = state.submitted || state.submitting;
+    otherBtn.addEventListener("click", () => selectMeta(item, "other"));
+    metaRow.appendChild(otherBtn);
+
+    card.appendChild(metaRow);
+
+    if (ch.mode === "other") {
+      const drawer = el("div", "input-drawer");
+      const ta = el("textarea", "other-textarea");
+      ta.id = `other-input-${item.id}`;
+      ta.placeholder = "Type your response for this item...";
+      ta.value = ch.otherText || "";
+      ta.disabled = state.submitted || state.submitting;
+      ta.addEventListener("input", (ev) => {
+        localDirty = true;
+        ch.otherText = ev.target.value;
+        scheduleDraftSave();
+      });
+      drawer.appendChild(ta);
+      card.appendChild(drawer);
+    } else if (ch.mode === "elaborate") {
+      const drawer = el("div", "input-drawer");
+      const inp = el("input", "elaborate-input");
+      inp.type = "text";
+      inp.id = `elab-input-${item.id}`;
+      inp.placeholder = "Optional: specific question or trade-off to elaborate...";
+      inp.value = ch.elaborateNote || "";
+      inp.disabled = state.submitted || state.submitting;
+      inp.addEventListener("input", (ev) => {
+        localDirty = true;
+        ch.elaborateNote = ev.target.value;
+        scheduleDraftSave();
+      });
+      drawer.appendChild(inp);
+      card.appendChild(drawer);
+    }
+
+    return card;
+  }
+
+  function render() {
+    const root = document.getElementById("app-root");
+    root.innerHTML = "";
+
+    const counts = computeCounts();
+
+    const header = el("div", "panel-header");
+    const titleWrap = el("div", "panel-title-wrap");
+    titleWrap.appendChild(el("span", "brand-dot"));
+    titleWrap.appendChild(el("h3", "panel-title", state.title));
+    header.appendChild(titleWrap);
+
+    const pills = el("div", "tally-pills");
+    if (counts.answered > 0) pills.appendChild(el("span", "badge success", `${counts.answered} answered`));
+    if (counts.elaborate > 0) pills.appendChild(el("span", "badge info", `${counts.elaborate} elaborate`));
+    if (counts.held > 0) pills.appendChild(el("span", "badge warning", `${counts.held} held`));
+    if (counts.pending > 0) pills.appendChild(el("span", "badge", `${counts.pending} open`));
+    header.appendChild(pills);
+    root.appendChild(header);
+
+    if (counts.total === 0) {
+      root.appendChild(el("div", "empty-box", "No open or held decisions right now."));
+      return;
+    }
+
+    if (state.submitted) {
+      const sb = el("div", "submitted-banner");
+      sb.appendChild(
+        el(
+          "span",
+          "",
+          `Submitted (${counts.answered} answered, ${counts.elaborate} to elaborate, ${counts.held} held).`
+        )
+      );
+      const editBtn = el("button", "secondary-btn", "Edit / Resend");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => {
+        localDirty = true;
+        state.submitted = false;
+        state.fallbackCopyText = "";
+        scheduleDraftSave({ submitted: false });
+        render();
+      });
+      sb.appendChild(editBtn);
+      root.appendChild(sb);
+    }
+
+    if (state.errorMsg) {
+      root.appendChild(el("div", "error-banner", state.errorMsg));
+    }
+
+    if (state.fallbackCopyText) {
+      const fbWrap = el("div", "input-drawer");
+      const fbArea = el("textarea", "other-textarea");
+      fbArea.readOnly = true;
+      fbArea.value = state.fallbackCopyText;
+      fbWrap.appendChild(fbArea);
+      root.appendChild(fbWrap);
+    }
+
+    if (state.items.length > 0) {
+      if (state.heldItems.length > 0) {
+        root.appendChild(el("div", "section-heading", `Open & Elaborated Items (${state.items.length})`));
+      }
+      const activeStack = el("div", "items-stack");
+      for (const it of state.items) {
+        activeStack.appendChild(renderItemCard(it));
+      }
+      root.appendChild(activeStack);
+    }
+
+    if (state.heldItems.length > 0) {
+      root.appendChild(el("div", "section-heading", `Held Items (${state.heldItems.length})`));
+      const heldStack = el("div", "items-stack");
+      for (const hit of state.heldItems) {
+        heldStack.appendChild(renderItemCard(hit));
+      }
+      root.appendChild(heldStack);
+    }
+
+    if (!state.submitted) {
+      const footer = el("div", "footer-bar");
+      footer.appendChild(
+        el(
+          "span",
+          "footer-hint",
+          counts.pending > 0
+            ? `${counts.pending} item(s) still need an option, Elaborate, Hold, or Other.`
+            : "Ready to submit."
+        )
+      );
+
+      const btnGroup = el("div", "footer-buttons");
+      if (counts.pending > 0) {
+        const holdRemBtn = el("button", "secondary-btn", "Hold Unselected");
+        holdRemBtn.type = "button";
+        holdRemBtn.disabled = state.submitting;
+        holdRemBtn.addEventListener("click", holdRemaining);
+        btnGroup.appendChild(holdRemBtn);
+      }
+
+      const submitLabel = state.submitting
+        ? "Submitting..."
+        : initialized && !canSendMessage()
+        ? "Save Decisions"
+        : "Submit Decisions";
+      const submitBtn = el("button", "primary-btn", submitLabel);
+      submitBtn.type = "button";
+      submitBtn.disabled = state.submitting;
+      submitBtn.addEventListener("click", submitAll);
+      btnGroup.appendChild(submitBtn);
+
+      footer.appendChild(btnGroup);
+      root.appendChild(footer);
+    }
+  }
+
+  // Register postMessage listener BEFORE sending ui/initialize so zero host messages are missed!
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+
+    // Responses to our outbound requests
+    if (msg.id !== undefined && msg.method === undefined) {
+      const pending = pendingRpc.get(msg.id);
+      if (pending) {
+        pendingRpc.delete(msg.id);
+        if (pending.timer) clearTimeout(pending.timer);
+        if (msg.error) pending.reject(msg.error);
+        else pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Host -> Guest requests (e.g. ping)
+    if (msg.method === "ping" && msg.id !== undefined) {
+      postToHost({ jsonrpc: "2.0", id: msg.id, result: {} });
+      return;
+    }
+
+    // Host -> Guest notifications
+    const params = msg.params || {};
+    if (msg.method === "ui/notifications/tool-input") {
+      if (params.arguments && !state.panelId) {
+        loadStructuredPayload(params.arguments);
+      }
+    } else if (msg.method === "ui/notifications/tool-result") {
+      if (params.structuredContent) {
+        loadStructuredPayload(params.structuredContent);
+      }
+    } else if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(params);
+    }
+  });
+
+  // Auto-report height changes to inline iframe container after handshake without duplicate-size loops
+  let lastW = 0;
+  let lastH = 0;
+  function reportSizeIfChanged() {
+    if (!initialized) return;
+    const root = document.getElementById("app-root");
+    if (!root) return;
+    const rect = root.getBoundingClientRect();
+    const w = Math.ceil(rect.width);
+    const h = Math.ceil(rect.height);
+    if (h > 0 && (w !== lastW || h !== lastH)) {
+      lastW = w;
+      lastH = h;
+      rpcNotify("ui/notifications/size-changed", { width: w, height: h });
+    }
+  }
+
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(reportSizeIfChanged);
+    ro.observe(document.getElementById("app-root"));
+  }
+
+  // Boot handshake
+  rpcRequest("ui/initialize", {
+    protocolVersion: PROTOCOL_VERSION,
+    appInfo: { name: "cjig-decision-panel", version: "1.0.2" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  })
+    .then((initRes) => {
+      if (initRes && typeof initRes === "object") {
+        hostCapabilities = initRes.hostCapabilities || {};
+        applyHostContext(initRes.hostContext);
+      }
+      initialized = true;
+      rpcNotify("ui/notifications/initialized", {});
+      reportSizeIfChanged();
+      if (state.panelId && state.panelId !== "panel-live" && state.panelId !== "panel-empty") {
+        hydratePanelState(state.deckId, state.panelId);
+        render();
+      }
+    })
+    .catch(() => {
+      // Standalone browser preview fallback
+    });
+})();
+</script>
+</body>
+</html>

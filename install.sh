@@ -10,6 +10,6 @@ python3 "$REPO_ROOT/scripts/build_cjig.py"
 mkdir -p "$(dirname "$DEST")"
 rm -rf "$DEST"
 cp -R "$REPO_ROOT/plugin" "$DEST"
-chmod +x "$DEST"/hooks/*.py "$DEST"/templates/cjig/cjig.py "$DEST"/templates/cjig/scripts/*.sh "$DEST"/templates/cjig/scripts/*.py
+chmod +x "$DEST"/hooks/*.py "$DEST"/mcp/*.py "$DEST"/templates/cjig/cjig.py "$DEST"/templates/cjig/scripts/*.sh "$DEST"/templates/cjig/scripts/*.py
 
 echo "Installed carbon-jig plugin to: $DEST"

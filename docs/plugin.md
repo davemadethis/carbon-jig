@@ -1,6 +1,6 @@
 # Plugin
 
-The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plugin.json`, `hooks.json`, `hooks/`, `skills/`, `templates/`, and `assets/logo.svg`).
+The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plugin.json`, `hooks.json`, `hooks/`, `mcp_config.json`, `mcp/`, `rules/`, `skills/`, `templates/`, and `assets/logo.svg`).
 
 ## Lifecycle Hooks
 
@@ -10,6 +10,10 @@ The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plu
 - `pre_tool_guard.py` (`PreToolUse` on `run_command`): blocks `git commit --no-verify` / `-n` with `{"decision": "deny"}`.
 - `post_edit_format.py` (`PostToolUse` on file writes/edits): runs `.cjig/scripts/format.sh` silently and emits `{}`.
 - `stop_check.py` (`Stop`): checks `terminationReason == "NO_TOOL_CALL"` and `not continuationActive`, caches passing git tree hashes, and returns `{"decision": "continue"}` with failure output if quick `check.sh` fails.
+
+## Decision Panel MCP App and Rule
+
+`plugin/mcp_config.json` launches `plugin/mcp/cjig_ui_server.py`, a zero-dependency stdlib-Python MCP App server serving `ui://cjig/decision-panel.html` (`plugin/mcp/cjig_panel.html`, MIME `text/html;profile=mcp-app`) alongside `present_decisions`, `open_decisions_pane`, `get_decision_panel_state`, `save_decision_draft`, and `submit_decisions`. While the plugin is enabled, `plugin/rules/AGENTS.md` directs turns ending with questions or proposed paths forward into one unified button panel where every item — new, elaborated with expanded context, or carried in the held list — offers concrete choices plus `Elaborate`, `Hold`, and a per-item `Other` text box.
 
 ## Skills and Seed Templates
 
@@ -21,5 +25,6 @@ The `plugin/` directory packages Carbon Jig as a native Antigravity plugin (`plu
 
 ## Invariants
 
-- Un-enabled repositories (missing `.git/cjig/enabled`) never execute repo scripts from `PostToolUse` or `Stop` hooks — prevents untrusted cloned repos from running code via plugin hooks; held by `tests/smoke.py` (`test_antigravity_hooks_opt_in_and_loop_guard`).
+- Un-enabled repositories (missing `.git/cjig/enabled`) never execute repo scripts from `SessionStart`, `PostToolUse`, or `Stop` hooks — prevents untrusted cloned repos from running code via plugin hooks; held by `tests/smoke.py` (`test_antigravity_hooks_opt_in_and_loop_guard`).
 - `Stop` hook immediately allows termination whenever `continuationActive` is `true` — prevents infinite continuation loops; held by `tests/smoke.py` (`test_antigravity_hooks_opt_in_and_loop_guard`).
+- Decision panel persists held items across turns while dropping answered/`Other` items and keeping `Elaborate`, `Hold`, and `Other` on every item — prevents lost deferred decisions; held by `tests/smoke.py` (`test_mcp_decision_ui_server_and_state_machine`).

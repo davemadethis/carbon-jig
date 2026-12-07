@@ -17,7 +17,14 @@ assert len(pj.get("suggestedPrompts", [])) <= 3
 assert (Path("plugin") / pj["logo"]).is_file()
 hj = json.loads(Path("plugin/hooks.json").read_text())
 assert hj, "hooks.json empty"
-' || fail "plugin manifest or hooks.json schema check failed"
+mj = json.loads(Path("plugin/mcp_config.json").read_text())
+assert "cjig-ui" in mj.get("mcpServers", {}), "mcp_config.json missing cjig-ui server"
+assert Path("plugin/mcp/cjig_ui_server.py").is_file(), "missing cjig_ui_server.py"
+assert Path("plugin/mcp/cjig_panel.html").is_file(), "missing cjig_panel.html"
+rule_txt = Path("plugin/rules/AGENTS.md").read_text()
+assert not rule_txt.startswith("---"), "plugin/rules/AGENTS.md must be plain markdown without frontmatter"
+assert "present_decisions" in rule_txt
+' || fail "plugin manifest, hooks.json, mcp_config.json, or rules check failed"
 
 if [ "$full" = 1 ]; then
   python3 -m unittest discover -s tests -p 'smoke.py' -v || fail "smoke suite failed"

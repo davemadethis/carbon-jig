@@ -486,11 +486,18 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(br_missing.returncode, 2)
         self.assertIn("no open job 'no-such-job'", br_missing.stderr)
 
-        # 4. After worker commits code, `cjig next` hints fresh reviewer subagent; after blocking finding, hints worker subagent
+        # 4. Uncommitted edits at commits_ahead == 0 still report `next = work` (never premature `review-work`)
         (wt / "src" / "calc" / "math_logic.py").write_text(
             "SCHEMA_VERSION = 42\ndef add(a: int, b: int) -> int:\n    return a + b\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
             encoding="utf-8",
         )
+        nxt_dirty = run_cmd(repo, sys.executable, str(CJIG_BIN), "next", "worker-task", env_extra=self.env)
+        self.assertEqual(nxt_dirty.returncode, 0, nxt_dirty.stderr)
+        self.assertIn("next = work", nxt_dirty.stdout)
+        self.assertIn("uncommitted edits in worktree", nxt_dirty.stdout)
+        self.assertNotIn("review-work", nxt_dirty.stdout)
+
+        # 5. After worker commits code, `cjig next` hints fresh reviewer subagent; after blocking finding, hints worker subagent
         run_cmd(wt, "git", "add", "src/calc/math_logic.py")
         self.assertEqual(run_cmd(wt, "git", "commit", "-m", "implement mul").returncode, 0)
 

@@ -4786,8 +4786,9 @@ def cmd_next(args: argparse.Namespace) -> int:
                     f"{jname}: next = investigate (3 code strikes -> dispatch fresh investigator subagent "
                     f"via `cjig brief investigate {jname}`)"
                 )
-            elif commits_ahead == 0 and not wt_dirty and not recs:
-                print(f"{jname}: next = work (dispatch worker subagent via `cjig brief work {jname}`)")
+            elif commits_ahead == 0 and not recs:
+                suffix = " — uncommitted edits in worktree" if wt_dirty else ""
+                print(f"{jname}: next = work (dispatch worker subagent via `cjig brief work {jname}`{suffix})")
             elif not matching:
                 step = "review-change" if recs else "review-work"
                 print(

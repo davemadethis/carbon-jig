@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from .core import flatten_systems, matches_any, worktrees_root
+from .core import flatten_systems, iter_repo_files, matches_any, worktrees_root
 
 IMPURE_PY_MODULES = {
     "socket", "ssl", "http", "urllib", "subprocess", "sqlite3",
@@ -43,18 +43,6 @@ STAMP_NAME_RE = re.compile(
 )
 
 
-def _iter_repo_files(root: Path) -> list[tuple[Path, str]]:
-    out: list[tuple[Path, str]] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(p.startswith(".") or p in {"node_modules", "__pycache__", "build", "dist", "out", "target"} for p in rel_parts):
-            continue
-        out.append((path, path.relative_to(root).as_posix()))
-    return out
-
-
 def _strip_c_comments(code: str) -> str:
     return re.sub(r"//.*|/\*[\s\S]*?\*/", lambda m: "\n" * m.group(0).count("\n"), code)
 
@@ -85,7 +73,7 @@ def run_code_and_test_lint(root: Path, systems_doc: dict[str, Any]) -> list[str]
     """Run C1, C2, T1, T2, and T3 checks across the repository."""
     errors: list[str] = []
     flat = flatten_systems(systems_doc)
-    files = _iter_repo_files(root)
+    files = iter_repo_files(root)
 
     # 0. System schema sanity: every system must declare page, code, tests
     for sname, cfg in flat.items():
@@ -299,7 +287,7 @@ def check_worktree_globber_hazards(root: Path, config: dict[str, Any] | None = N
 
     warnings: list[str] = []
     wt_resolved = wt_root.resolve()
-    for path, rel in _iter_repo_files(root):
+    for path, rel in iter_repo_files(root):
         if not wt_resolved.is_relative_to(path.parent.resolve()):
             continue
         name = path.name

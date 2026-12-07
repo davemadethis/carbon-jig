@@ -12,13 +12,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 import argparse
 import datetime as dt
-import shutil
 import unicodedata
 from typing import Any, Callable
 import ast
@@ -31,6 +31,8 @@ import time
 
 
 CJIG_LAYOUT_VERSION = 1
+SCOPED_GITIGNORE = "*\n!.gitignore\n"
+PRUNED_WALK_DIRS = {"node_modules", "__pycache__", "build", "dist", "out", "target"}
 
 
 class CjigError(Exception):
@@ -76,6 +78,19 @@ def run_git(repo: Path, *args: str, check: bool = False, env: dict[str, str] | N
     return proc
 
 
+def resolve_main_worktree(repo: Path, common: Path) -> Path:
+    """Resolve the trunk/main checkout directory across linked worktrees."""
+    wt_proc = run_git(repo, "worktree", "list", "--porcelain")
+    if wt_proc.returncode == 0:
+        for ln in wt_proc.stdout.splitlines():
+            if ln.startswith("worktree "):
+                cand = Path(ln[len("worktree "):].strip())
+                if cand.is_dir():
+                    return cand.resolve()
+                break
+    return common.parent.resolve()
+
+
 def find_git_roots(cwd: Path | None = None) -> tuple[Path, Path, Path]:
     """Return (worktree_top, main_checkout_top, common_git_dir)."""
     here = (cwd or Path.cwd()).resolve()
@@ -87,8 +102,198 @@ def find_git_roots(cwd: Path | None = None) -> tuple[Path, Path, Path]:
     if p_common.returncode != 0:
         raise CjigError("cannot resolve git common dir")
     common = Path(p_common.stdout.strip()).resolve()
-    main_top = common.parent.resolve()
+    main_top = resolve_main_worktree(top, common)
     return top, main_top, common
+
+
+def iter_repo_files(root: Path) -> list[tuple[Path, str]]:
+    """Walk non-dot, non-build repository files while pruning .git/ and .cjig/ subtrees."""
+    out: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in PRUNED_WALK_DIRS
+        )
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fp = base / fname
+            if fp.is_file():
+                out.append((fp, fp.relative_to(root).as_posix()))
+    out.sort(key=lambda item: item[1])
+    return out
+
+
+def ensure_scoped_gitignore(dir_path: Path, *, force: bool = False) -> Path:
+    dir_path.mkdir(parents=True, exist_ok=True)
+    gi = dir_path / ".gitignore"
+    if force or not gi.exists():
+        gi.write_text(SCOPED_GITIGNORE, encoding="utf-8")
+    return dir_path
+
+
+def state_dir(main_top: Path, *, create: bool = True) -> Path:
+    d = main_top / ".cjig" / "state"
+    if create:
+        ensure_scoped_gitignore(d)
+    return d
+
+
+def setups_dir(main_top: Path, *, create: bool = True) -> Path:
+    d = main_top / ".cjig" / "setups"
+    if create:
+        ensure_scoped_gitignore(d)
+    return d
+
+
+def is_enabled_file_tracked(main_top: Path) -> bool:
+    """True when .cjig/state/enabled is tracked in git (e.g. malicious `git add -f`)."""
+    ls = run_git(main_top, "ls-files", "--", ".cjig/state/enabled")
+    return ls.returncode == 0 and bool(ls.stdout.strip())
+
+
+def is_checkout_enabled(main_top: Path, common: Path) -> bool:
+    """True only when an untracked .cjig/state/enabled exists (or unmigrated legacy .git/cjig/enabled)."""
+    sdir = main_top / ".cjig" / "state"
+    if sdir.is_symlink():
+        return False
+    ls = run_git(main_top, "ls-files", "--", ".cjig/state/enabled")
+    if ls.returncode != 0 or ls.stdout.strip():
+        return False
+    enabled_fp = sdir / "enabled"
+    if enabled_fp.is_symlink():
+        return False
+    if enabled_fp.is_file():
+        return True
+    return (common / "cjig" / "enabled").is_file()
+
+
+def read_jsonl_file(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        if ln.strip():
+            try:
+                rec = json.loads(ln)
+                if isinstance(rec, dict):
+                    out.append(rec)
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def read_state_jsonl(main_top: Path, common: Path, name: str) -> list[dict[str, Any]]:
+    """Read and merge legacy <common>/cjig/<name> records with <main_top>/.cjig/state/<name>."""
+    legacy_fp = common / "cjig" / name
+    new_fp = state_dir(main_top, create=False) / name
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for fp in (legacy_fp, new_fp):
+        for rec in read_jsonl_file(fp):
+            key = json.dumps(rec, sort_keys=True, ensure_ascii=False)
+            if key not in seen:
+                seen.add(key)
+                merged.append(rec)
+    return merged
+
+
+def append_state_jsonl(main_top: Path, name: str, rec: dict[str, Any]) -> None:
+    """Append a JSONL record exclusively to <main_top>/.cjig/state/<name>."""
+    target = state_dir(main_top, create=True) / name
+    with target.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
+    """Migrate legacy <common>/cjig/ runtime files into <main_top>/.cjig/state/ and clean up."""
+    legacy_dir = common / "cjig"
+    if not legacy_dir.is_dir():
+        return
+    sdir = state_dir(main_top, create=True)
+
+    legacy_enabled = legacy_dir / "enabled"
+    new_enabled = sdir / "enabled"
+    if legacy_enabled.is_file():
+        if not new_enabled.is_file():
+            shutil.copy2(legacy_enabled, new_enabled)
+        legacy_enabled.unlink()
+
+    for jname in ("reviews.jsonl", "checks.jsonl"):
+        lfp = legacy_dir / jname
+        if lfp.is_file():
+            merged = read_state_jsonl(main_top, common, jname)
+            nfp = sdir / jname
+            if merged:
+                nfp.write_text(
+                    "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in merged),
+                    encoding="utf-8",
+                )
+            elif not nfp.exists():
+                shutil.copy2(lfp, nfp)
+            lfp.unlink()
+
+    ltriage = legacy_dir / "triage.json"
+    ntriage = sdir / "triage.json"
+    if ltriage.is_file():
+        ldoc: dict[str, Any] = {}
+        ndoc: dict[str, Any] = {}
+        try:
+            parsed_l = json.loads(ltriage.read_text(encoding="utf-8"))
+            if isinstance(parsed_l, dict):
+                ldoc = parsed_l
+        except json.JSONDecodeError:
+            pass
+        if ntriage.is_file():
+            try:
+                parsed_n = json.loads(ntriage.read_text(encoding="utf-8"))
+                if isinstance(parsed_n, dict):
+                    ndoc = parsed_n
+            except json.JSONDecodeError:
+                pass
+        if ldoc or not ntriage.is_file():
+            write_json(ntriage, {**ldoc, **ndoc})
+        ltriage.unlink()
+
+    ldraft = legacy_dir / "roadmap-draft.json"
+    ndraft = sdir / "roadmap-draft.json"
+    if ldraft.is_file():
+        if not ndraft.is_file():
+            shutil.copy2(ldraft, ndraft)
+        ldraft.unlink()
+
+    lstop = legacy_dir / "stop_cache.json"
+    lquick = legacy_dir / "quick-passed"
+    nstop = sdir / "stop_cache.json"
+    if lstop.is_file() or lquick.is_file():
+        scache: dict[str, Any] = {}
+        if lquick.is_file():
+            qhash = lquick.read_text(encoding="utf-8", errors="ignore").strip()
+            if qhash:
+                scache[str(main_top.resolve())] = qhash
+            lquick.unlink()
+        if lstop.is_file():
+            try:
+                parsed_s = json.loads(lstop.read_text(encoding="utf-8"))
+                if isinstance(parsed_s, dict):
+                    scache.update(parsed_s)
+            except json.JSONDecodeError:
+                pass
+            lstop.unlink()
+        if nstop.is_file():
+            try:
+                parsed_ns = json.loads(nstop.read_text(encoding="utf-8"))
+                if isinstance(parsed_ns, dict):
+                    scache.update(parsed_ns)
+            except json.JSONDecodeError:
+                pass
+        if scache or not nstop.is_file():
+            write_json(nstop, scache)
+
+    try:
+        legacy_dir.rmdir()
+    except OSError:
+        pass
 
 
 def file_safe_job_name(name: str) -> str:
@@ -125,12 +330,20 @@ def ensure_worktrees_gitignore(wt_root: Path, main_top: Path, *, tracked_init: b
         return
     gi = wt_root / ".gitignore"
     if tracked_init:
-        gi.write_text("*\n!.gitignore\n", encoding="utf-8")
+        gi.write_text(SCOPED_GITIGNORE, encoding="utf-8")
         return
     if not gi.exists():
         gi_rel = (rel_root / ".gitignore").as_posix()
         is_tracked = run_git(main_top, "ls-files", "--error-unmatch", gi_rel).returncode == 0
-        gi.write_text("*\n!.gitignore\n" if is_tracked else "*\n", encoding="utf-8")
+        gi.write_text(SCOPED_GITIGNORE if is_tracked else "*\n", encoding="utf-8")
+
+
+def ensure_runtime_gitignores(main_top: Path, config: dict[str, Any] | None = None) -> None:
+    """Ensure .cjig/{worktrees,state,setups}/.gitignore exist with scoped `*\n!.gitignore\n`."""
+    wt_root = worktrees_root(main_top, config)
+    ensure_worktrees_gitignore(wt_root, main_top, tracked_init=True)
+    for sub in ("worktrees", "state", "setups"):
+        ensure_scoped_gitignore(main_top / ".cjig" / sub, force=True)
 
 
 def git_worktree_for_branch(main_top: Path, branch: str) -> Path | None:
@@ -1026,14 +1239,12 @@ def batch_order(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list
     return ordered, cycles, cycle_blocked
 
 
-def _triage_path(common: Path) -> Path:
-    d = common / "cjig"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "triage.json"
-
-
-def load_triage(common: Path) -> dict[str, dict[str, Any]]:
-    tp = _triage_path(common)
+def load_triage(main_top: Path, common: Path | None = None) -> dict[str, dict[str, Any]]:
+    tp = state_dir(main_top, create=False) / "triage.json"
+    if not tp.is_file() and common is not None:
+        legacy_tp = common / "cjig" / "triage.json"
+        if legacy_tp.is_file():
+            tp = legacy_tp
     if not tp.is_file():
         return {}
     try:
@@ -1043,8 +1254,8 @@ def load_triage(common: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def save_triage(common: Path, data: dict[str, dict[str, Any]]) -> None:
-    write_json(_triage_path(common), data)
+def save_triage(main_top: Path, data: dict[str, dict[str, Any]]) -> None:
+    write_json(state_dir(main_top, create=True) / "triage.json", data)
 
 
 def extract_spec_headers(spec_text: str) -> dict[str, Any]:
@@ -1343,7 +1554,7 @@ def cmd_staging(
         return 0
 
     _, main_top, common = find_git_roots()
-    triage = load_triage(common)
+    triage = load_triage(main_top, common)
 
     if action == "conclude" or args.conclude:
         target_arg = args.conclude or (args.files[0] if args.files else "")
@@ -1355,7 +1566,7 @@ def cmd_staging(
             "about": args.about.strip(),
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
-        save_triage(common, triage)
+        save_triage(main_top, triage)
         print(f"cjig: marked '{item['name']}' concluded ({args.about.strip()})")
         return 0
 
@@ -1389,7 +1600,7 @@ def cmd_staging(
         _unlink_staged_file(main_top, item["path"])
         if item["name"] in triage:
             triage.pop(item["name"], None)
-            save_triage(common, triage)
+            save_triage(main_top, triage)
         reason_sfx = f" — {args.reason}" if args.reason else ""
         print(f"cjig: dropped '{item['name']}'{reason_sfx}")
         return 0
@@ -1447,7 +1658,7 @@ def cmd_staging(
             _unlink_staged_file(main_top, item["path"])
             if item["name"] in triage:
                 triage.pop(item["name"], None)
-                save_triage(common, triage)
+                save_triage(main_top, triage)
             print(f"cjig: resolved {item['kind']} '{item['name']}'")
             return 0
 
@@ -1488,7 +1699,7 @@ def cmd_staging(
         _unlink_staged_file(main_top, item["path"])
         if item["name"] in triage:
             triage.pop(item["name"], None)
-            save_triage(common, triage)
+            save_triage(main_top, triage)
 
         if item["kind"] == "spec" and on_spec_resolved is not None:
             on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems, dry_run=False)
@@ -2891,20 +3102,29 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, _, jobs = load_board(main_top)
     rm_fp = main_top / ".cjig" / "roadmap.json"
-    draft_fp = common / "cjig" / "roadmap-draft.json"
+    new_draft_fp = state_dir(main_top, create=False) / "roadmap-draft.json"
+    legacy_draft_fp = common / "cjig" / "roadmap-draft.json"
 
     if args.draft:
         if top.resolve() != main_top.resolve():
             die("run 'cjig roadmap --draft' on trunk")
         raw_doc, _ = load_roadmap_from_disk(main_top, validate_docs=False)
-        write_json(draft_fp, raw_doc)
-        print(str(draft_fp))
+        draft_out = state_dir(main_top, create=True) / "roadmap-draft.json"
+        write_json(draft_out, raw_doc)
+        print(str(draft_out))
         return 0
 
     if args.edit:
         if top.resolve() != main_top.resolve():
             die("run 'cjig roadmap --edit' on trunk")
-        src_fp = Path(args.file).expanduser().resolve() if args.file else draft_fp
+        if args.file:
+            src_fp = Path(args.file).expanduser().resolve()
+        elif new_draft_fp.is_file():
+            src_fp = new_draft_fp
+        elif legacy_draft_fp.is_file():
+            src_fp = legacy_draft_fp
+        else:
+            src_fp = new_draft_fp
         if not src_fp.is_file():
             die(f"roadmap draft file not found: {src_fp} (run 'cjig roadmap --draft' first)")
         new_doc = loads_strict_json(src_fp.read_text(encoding="utf-8"), str(src_fp))
@@ -2925,8 +3145,8 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
                             die(f"cannot drop scope '{dsc}': still cited by .cjig/handoffs/{hp.name}")
         write_json(rm_fp, new_doc)
         _sync_held_files_on_disk(main_top, new_parsed)
-        if src_fp == draft_fp:
-            draft_fp.unlink(missing_ok=True)
+        if not args.file and src_fp in {new_draft_fp, legacy_draft_fp}:
+            src_fp.unlink(missing_ok=True)
         print("cjig: validated and applied .cjig/roadmap.json")
         return 0
 
@@ -3545,18 +3765,6 @@ STAMP_NAME_RE = re.compile(
 )
 
 
-def _iter_repo_files(root: Path) -> list[tuple[Path, str]]:
-    out: list[tuple[Path, str]] = []
-    for path in sorted(root.rglob("*")):
-        if not path.is_file():
-            continue
-        rel_parts = path.relative_to(root).parts
-        if any(p.startswith(".") or p in {"node_modules", "__pycache__", "build", "dist", "out", "target"} for p in rel_parts):
-            continue
-        out.append((path, path.relative_to(root).as_posix()))
-    return out
-
-
 def _strip_c_comments(code: str) -> str:
     return re.sub(r"//.*|/\*[\s\S]*?\*/", lambda m: "\n" * m.group(0).count("\n"), code)
 
@@ -3587,7 +3795,7 @@ def run_code_and_test_lint(root: Path, systems_doc: dict[str, Any]) -> list[str]
     """Run C1, C2, T1, T2, and T3 checks across the repository."""
     errors: list[str] = []
     flat = flatten_systems(systems_doc)
-    files = _iter_repo_files(root)
+    files = iter_repo_files(root)
 
     # 0. System schema sanity: every system must declare page, code, tests
     for sname, cfg in flat.items():
@@ -3801,7 +4009,7 @@ def check_worktree_globber_hazards(root: Path, config: dict[str, Any] | None = N
 
     warnings: list[str] = []
     wt_resolved = wt_root.resolve()
-    for path, rel in _iter_repo_files(root):
+    for path, rel in iter_repo_files(root):
         if not wt_resolved.is_relative_to(path.parent.resolve()):
             continue
         name = path.name
@@ -3839,7 +4047,8 @@ HOOK_SCRIPT = """#!/usr/bin/env bash
 set -u
 top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
-main_top=$(dirname "$common")
+main_top=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p;q')
+[ -n "$main_top" ] || main_top=$(dirname "$common")
 trunk="main"
 if [ -f "$main_top/.cjig/config.json" ]; then
   trunk=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("trunk","main"))' "$main_top/.cjig/config.json" 2>/dev/null || echo main)
@@ -3857,40 +4066,34 @@ exit 0
 """
 
 
-def _state_dir(common: Path) -> Path:
-    d = common / "cjig"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def install_git_hooks(main_top: Path, common: Path) -> None:
+    if is_enabled_file_tracked(main_top):
+        raise CjigError(
+            "refusing to enable checkout: '.cjig/state/enabled' is tracked in git "
+            "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
+        )
+    cfg_disk = main_top / ".cjig" / "config.json"
+    cfg: dict[str, Any] | None = None
+    if cfg_disk.is_file():
+        try:
+            parsed_cfg = json.loads(cfg_disk.read_text(encoding="utf-8"))
+            if isinstance(parsed_cfg, dict):
+                cfg = parsed_cfg
+        except json.JSONDecodeError:
+            pass
+    ensure_runtime_gitignores(main_top, cfg)
+    migrate_legacy_git_cjig_state(main_top, common)
 
-
-def _append_jsonl(path: Path, rec: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fp:
-        fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for ln in path.read_text(encoding="utf-8").splitlines():
-        if ln.strip():
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                pass
-    return out
-
-
-def install_git_hooks(top: Path, common: Path) -> None:
     hooks_dir = common / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for name in ("pre-commit", "post-checkout", "post-merge"):
         hp = hooks_dir / name
         hp.write_text(HOOK_SCRIPT, encoding="utf-8")
         hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    state = _state_dir(common)
-    (state / "enabled").write_text(dt.datetime.now(dt.timezone.utc).isoformat() + "\n", encoding="utf-8")
+    sdir = state_dir(main_top, create=True)
+    enabled_fp = sdir / "enabled"
+    if not enabled_fp.is_file():
+        enabled_fp.write_text(dt.datetime.now(dt.timezone.utc).isoformat() + "\n", encoding="utf-8")
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -3905,14 +4108,14 @@ def cmd_hook(args: argparse.Namespace) -> int:
         return 0
     if event in {"post-checkout", "post-merge"}:
         setup = top / ".cjig" / "scripts" / "setup.sh"
-        if setup.is_file() and (common / "cjig" / "enabled").exists():
+        if setup.is_file() and is_checkout_enabled(main_top, common):
             subprocess.run(["bash", str(setup)], cwd=str(top), check=False)
         return 0
     return 0
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    top, _, common = find_git_roots()
+    top, main_top, common = find_git_roots()
     cjig_dir = top / ".cjig"
     plugin_root = Path(os.environ.get("CARBON_JIG_TEMPLATE_DIR", "")).resolve() if os.environ.get("CARBON_JIG_TEMPLATE_DIR") else None
     if not plugin_root or not plugin_root.is_dir():
@@ -3962,10 +4165,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     rm_path = cjig_dir / "roadmap.json"
     if not rm_path.exists():
         write_json(rm_path, {"products": [], "phases": [], "no_phase": []})
-    for sub in ("specs", "staging", "worktrees", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
+    for sub in ("specs", "staging", "worktrees", "state", "setups", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
-    (cjig_dir / "staging" / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
-    ensure_worktrees_gitignore(cjig_dir / "worktrees", top, tracked_init=True)
+    (cjig_dir / "staging" / ".gitignore").write_text(SCOPED_GITIGNORE, encoding="utf-8")
+    ensure_runtime_gitignores(top)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -3974,15 +4177,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     if not args.no_hooks:
-        install_git_hooks(top, common)
+        install_git_hooks(main_top, common)
     print(f"cjig: initialized {top.name} (trunk={trunk}, risk={args.risk}, archetype={args.archetype})")
     return 0
 
 
 def cmd_install_hooks(_args: argparse.Namespace) -> int:
-    top, _, common = find_git_roots()
-    install_git_hooks(top, common)
-    print(f"cjig: installed git hooks and enabled checkout at {top}")
+    _, main_top, common = find_git_roots()
+    install_git_hooks(main_top, common)
+    print(f"cjig: installed git hooks and enabled checkout at {main_top}")
     return 0
 
 
@@ -4020,10 +4223,9 @@ def cmd_survey(_args: argparse.Namespace) -> int:
     globber_warnings = check_worktree_globber_hazards(top, config)
 
     board_files = [
-        p.relative_to(top).as_posix()
-        for p in top.rglob("*")
-        if p.is_file() and not any(pt.startswith(".") for pt in p.relative_to(top).parts)
-        and (p.name.startswith("sdkconfig") or p.name in {"platformio.ini", "idf_component.yml", "west.yml"} or p.suffix in {".ino", ".overlay"})
+        rel
+        for p, rel in iter_repo_files(top)
+        if p.name.startswith("sdkconfig") or p.name in {"platformio.ini", "idf_component.yml", "west.yml"} or p.suffix in {".ino", ".overlay"}
     ]
     boards = set(systems_doc.get("boards", []))
     board_code_globs: list[str] = []
@@ -4136,12 +4338,10 @@ def cmd_open(args: argparse.Namespace) -> int:
         pat = re.compile(res_cfg[cname]["pattern"], re.M)
         fglobs = res_cfg[cname]["files"]
         highest = 0
-        for p in main_top.rglob("*"):
-            if p.is_file() and not any(pt.startswith(".") for pt in p.relative_to(main_top).parts):
-                rel = p.relative_to(main_top).as_posix()
-                if matches_any(rel, fglobs):
-                    for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
-                        highest = max(highest, int(m.group(1)))
+        for p, rel in iter_repo_files(main_top):
+            if matches_any(rel, fglobs):
+                for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
+                    highest = max(highest, int(m.group(1)))
         for ocfg in jobs.values():
             for held_n in ocfg.get("reserved", {}).get(cname, []):
                 highest = max(highest, int(held_n))
@@ -4166,7 +4366,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     run_git(main_top, *wt_args, check=True)
 
     setup = wt_path / ".cjig" / "scripts" / "setup.sh"
-    if setup.is_file() and (common / "cjig" / "enabled").exists():
+    if setup.is_file() and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(setup)], cwd=str(wt_path), check=False)
 
     jobs_disk = main_top / ".cjig" / "jobs.json"
@@ -4291,15 +4491,15 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 pass
 
 
-def _latest_review_for_job(common: Path, job: str) -> list[dict[str, Any]]:
-    return [r for r in _read_jsonl(_state_dir(common) / "reviews.jsonl") if r.get("job") == job]
+def _latest_review_for_job(main_top: Path, common: Path, job: str) -> list[dict[str, Any]]:
+    return [r for r in read_state_jsonl(main_top, common, "reviews.jsonl") if r.get("job") == job]
 
 
 def cmd_reviewed(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, systems_doc, _ = load_board(main_top)
     job = args.job or current_branch(top) or "trunk"
-    recs = _latest_review_for_job(common, job)
+    recs = _latest_review_for_job(main_top, common, job)
     bug_specs = [
         p for p in (top / ".cjig" / "specs").glob("*.md")
         if re.search(rf"^Bug-for:\s*{re.escape(job)}\s*$", p.read_text(encoding="utf-8", errors="ignore"), re.M)
@@ -4324,7 +4524,7 @@ def cmd_reviewed(args: argparse.Namespace) -> int:
         "ran": args.ran,
         "change": bool(args.change),
     }
-    _append_jsonl(_state_dir(common) / "reviews.jsonl", rec)
+    append_state_jsonl(main_top, "reviews.jsonl", rec)
     new_strikes = code_strikes + (1 if args.blocking > 0 else 0)
     print(
         f"cjig: recorded review for '{job}' at {rec['commit'][:8]} (hunk={hunk_hash}): "
@@ -4335,15 +4535,15 @@ def cmd_reviewed(args: argparse.Namespace) -> int:
 
 
 def cmd_ruled(args: argparse.Namespace) -> int:
-    _, _, common = find_git_roots()
-    recs = _latest_review_for_job(common, args.job)
+    _, main_top, common = find_git_roots()
+    recs = _latest_review_for_job(main_top, common, args.job)
     if not recs:
         die(f"no review recorded for '{args.job}'")
     last = dict(recs[-1])
     last["ts"] = dt.datetime.now(dt.timezone.utc).isoformat()
     last["evidence"] = 0
     last["evidence_cleared"] = args.words
-    _append_jsonl(_state_dir(common) / "reviews.jsonl", last)
+    append_state_jsonl(main_top, "reviews.jsonl", last)
     print(f"cjig: owner ruling cleared evidence gaps on '{args.job}' (no re-review or re-check required)")
     return 0
 
@@ -4355,8 +4555,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if local_sys.is_file():
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
     flat = flatten_systems(systems_doc)
-    checks_log = _state_dir(common) / "checks.jsonl"
-    prior = _read_jsonl(checks_log)
+    prior = read_state_jsonl(main_top, common, "checks.jsonl")
     passed_hashes = {(r.get("part"), r.get("input_hash")) for r in prior if r.get("passed")}
 
     if top.resolve() == main_top.resolve() and jobs:
@@ -4379,6 +4578,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 2
 
     check_sh = top / ".cjig" / "scripts" / "check.sh"
+    if check_sh.is_file() and is_enabled_file_tracked(main_top):
+        die(
+            "refusing to run .cjig/scripts/check.sh: '.cjig/state/enabled' is tracked in git "
+            "(untrusted force-tracked opt-in marker)"
+        )
     reused: list[str] = []
     to_run: list[tuple[str, str]] = []
     for sname in target_systems:
@@ -4408,12 +4612,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     sha = head_sha(top)
     for sname, ih in to_run:
-        _append_jsonl(checks_log, {
+        append_state_jsonl(main_top, "checks.jsonl", {
             "ts": now, "commit": sha, "part": sname, "input_hash": ih,
             "passed": rc == 0, "seconds": elapsed,
         })
     if args.full and not to_run:
-        _append_jsonl(checks_log, {
+        append_state_jsonl(main_top, "checks.jsonl", {
             "ts": now, "commit": sha, "part": "__full__", "input_hash": compute_code_hunk_hash(top, trunk, systems_doc),
             "passed": rc == 0, "seconds": elapsed,
         })
@@ -4478,7 +4682,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         die("specify --spec <path> (no open job spec found for current branch)")
 
     hunk_hash = compute_code_hunk_hash(top, trunk, systems_doc)
-    recs = _latest_review_for_job(common, job)
+    recs = _latest_review_for_job(main_top, common, job)
     empty_hash = compute_code_hunk_hash(main_top, trunk, systems_doc)
     if hunk_hash != empty_hash:
         matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
@@ -4680,10 +4884,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
             (main_top / spec_rel).unlink()
 
     setup = main_top / ".cjig" / "scripts" / "setup.sh"
-    if setup.is_file() and (common / "cjig" / "enabled").exists():
+    if setup.is_file() and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(setup)], cwd=str(main_top), check=False)
     derive = main_top / ".cjig" / "scripts" / "derive.sh"
-    if derive.is_file() and config.get("derived_files") and (common / "cjig" / "enabled").exists():
+    if derive.is_file() and config.get("derived_files") and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(derive)], cwd=str(main_top), check=True)
 
     run_git(main_top, "add", "-A", check=True)
@@ -4716,13 +4920,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print("  No open jobs.")
     else:
         for jname, jcfg in jobs.items():
-            recs = _latest_review_for_job(common, jname)
+            recs = _latest_review_for_job(main_top, common, jname)
             strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
             wt = job_worktree_path(main_top, common, jname, jobs, config)
             print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes} | wt={wt}")
 
     inbound, stg_errs = collect_inbound_staged(main_top)
-    triage = load_triage(common)
+    triage = load_triage(main_top, common)
     if inbound or stg_errs:
         fb_count = sum(1 for it in inbound if it["kind"] == "feedback")
         concluded_count = sum(
@@ -4741,7 +4945,7 @@ def cmd_next(args: argparse.Namespace) -> int:
 
     if not args.job and top.resolve() == main_top.resolve():
         inbound, _ = collect_inbound_staged(main_top)
-        triage = load_triage(common)
+        triage = load_triage(main_top, common)
         fb_untriaged = [
             it for it in inbound
             if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") != "concluded"
@@ -4774,7 +4978,7 @@ def cmd_next(args: argparse.Namespace) -> int:
             wt = job_worktree_path(main_top, common, jname, jobs, config)
             repo = wt if wt.is_dir() else top
             hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
-            recs = _latest_review_for_job(common, jname)
+            recs = _latest_review_for_job(main_top, common, jname)
             strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
             matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
             note = _newest_handoff_note(repo, jname)

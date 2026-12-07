@@ -20,7 +20,7 @@ or a release runs `--full`, which likewise reuses unchanged part passes.
 `-j`, `-n`) so concurrent worktrees share CPU cores cleanly. Run hermetically in temp directories
 with tool config pointed outside the working tree, zero live network calls in `check.sh`, and a
 clean `git status` afterward. Build expensive fixtures (migrated template databases, seeded git
-families) once as hash-keyed **stock setups** under `.git/cjig/setups/` and copy per test.
+families) once as hash-keyed **stock setups** under `.cjig/setups/` and copy per test.
 
 ## What tests prove
 

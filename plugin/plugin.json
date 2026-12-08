@@ -1,7 +1,7 @@
 {
   "name": "carbon-jig",
   "displayName": "Carbon Jig",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Lightweight deterministic engineering harness, 25/25 coding & testing standards, worktree job isolation, content-addressed gates, and verified firmware skills for Antigravity.",
   "logo": "assets/logo.svg",
   "author": {

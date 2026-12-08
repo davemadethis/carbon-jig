@@ -1,7 +1,7 @@
 {
   "runtime-under-dot-cjig": {
     "spec": ".cjig/specs/runtime-under-dot-cjig.md",
-    "state": "building",
+    "state": "gated",
     "owns": [
       "src/cjig/**",
       ".cjig/cjig.py",
@@ -14,6 +14,7 @@
       ".cjig/specs/runtime-under-dot-cjig.md"
     ],
     "after": [],
-    "reserved": {}
+    "reserved": {},
+    "gated_hunk_hash": "5b247f25328da212"
   }
 }

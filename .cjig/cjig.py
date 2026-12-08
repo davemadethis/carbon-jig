@@ -124,46 +124,128 @@ def iter_repo_files(root: Path) -> list[tuple[Path, str]]:
     return out
 
 
-def ensure_scoped_gitignore(dir_path: Path, *, force: bool = False) -> Path:
+def atomic_write_text(target: Path, content: str) -> None:
+    """Write text atomically via a PID-scoped temporary file in target.parent + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def ensure_scoped_gitignore(
+    dir_path: Path,
+    main_top: Path | None = None,
+    *,
+    tracked_init: bool = False,
+) -> Path:
     dir_path.mkdir(parents=True, exist_ok=True)
     gi = dir_path / ".gitignore"
-    if force or not gi.exists():
-        gi.write_text(SCOPED_GITIGNORE, encoding="utf-8")
+    if tracked_init:
+        atomic_write_text(gi, SCOPED_GITIGNORE)
+        return dir_path
+    if not gi.exists():
+        if main_top is not None:
+            try:
+                gi_rel = gi.resolve().relative_to(main_top.resolve()).as_posix()
+                is_tracked = run_git(main_top, "ls-files", "--error-unmatch", gi_rel).returncode == 0
+            except ValueError:
+                is_tracked = False
+            atomic_write_text(gi, SCOPED_GITIGNORE if is_tracked else "*\n")
+        else:
+            atomic_write_text(gi, SCOPED_GITIGNORE)
     return dir_path
 
 
 def state_dir(main_top: Path, *, create: bool = True) -> Path:
     d = main_top / ".cjig" / "state"
     if create:
-        ensure_scoped_gitignore(d)
+        ensure_scoped_gitignore(d, main_top, tracked_init=False)
     return d
 
 
 def setups_dir(main_top: Path, *, create: bool = True) -> Path:
     d = main_top / ".cjig" / "setups"
     if create:
-        ensure_scoped_gitignore(d)
+        ensure_scoped_gitignore(d, main_top, tracked_init=False)
     return d
 
 
-def is_enabled_file_tracked(main_top: Path) -> bool:
-    """True when .cjig/state/enabled is tracked in git (e.g. malicious `git add -f`)."""
-    ls = run_git(main_top, "ls-files", "--", ".cjig/state/enabled")
-    return ls.returncode == 0 and bool(ls.stdout.strip())
-
-
-def is_checkout_enabled(main_top: Path, common: Path) -> bool:
-    """True only when an untracked .cjig/state/enabled exists (or unmigrated legacy .git/cjig/enabled)."""
-    sdir = main_top / ".cjig" / "state"
-    if sdir.is_symlink():
-        return False
-    ls = run_git(main_top, "ls-files", "--", ".cjig/state/enabled")
-    if ls.returncode != 0 or ls.stdout.strip():
-        return False
+def inspect_enabled_tracking_hazard(repo: Path) -> tuple[bool, str]:
+    """Check symlinks, embedded .git/submodules, gitlinks (160000), and case-folded index tracking."""
+    cjig_dir = repo / ".cjig"
+    sdir = cjig_dir / "state"
     enabled_fp = sdir / "enabled"
-    if enabled_fp.is_symlink():
+    if cjig_dir.is_symlink() or sdir.is_symlink() or enabled_fp.is_symlink():
+        return True, "'.cjig/state/enabled' path traverses a symlink"
+    if (
+        (cjig_dir / ".git").exists()
+        or (cjig_dir / ".git").is_symlink()
+        or (sdir / ".git").exists()
+        or (sdir / ".git").is_symlink()
+    ):
+        return True, "'.cjig' or '.cjig/state' contains an embedded .git entry"
+    ls = run_git(
+        repo,
+        "ls-files",
+        "--stage",
+        "-z",
+        "--",
+        ":(icase).cjig",
+        ":(icase).cjig/state",
+        ":(icase).cjig/state/enabled",
+    )
+    if ls.returncode != 0:
+        return True, "git ls-files failed"
+    for raw_entry in ls.stdout.split("\0"):
+        if not raw_entry or "\t" not in raw_entry:
+            continue
+        meta, rel_path = raw_entry.split("\t", 1)
+        tokens = meta.split()
+        mode = tokens[0] if tokens else ""
+        p_low = rel_path.replace("\\", "/").lower().rstrip("/")
+        if p_low in {".cjig", ".cjig/state"}:
+            return True, f"'{rel_path}' is tracked in git (mode {mode})"
+        if p_low == ".cjig/state/enabled" or p_low.startswith(".cjig/state/enabled/"):
+            return True, f"'{rel_path}' is tracked in git (mode {mode})"
+        if mode in {"120000", "160000"} and p_low.startswith(".cjig/state/"):
+            return True, f"'{rel_path}' is a tracked symlink or submodule in git (mode {mode})"
+    return False, ""
+
+
+def is_enabled_file_tracked(repo: Path) -> bool:
+    """True when .cjig/state/enabled (any casing), symlink, or submodule hazard is tracked in git."""
+    hazard, _ = inspect_enabled_tracking_hazard(repo)
+    return hazard
+
+
+def is_checkout_enabled(main_top: Path, common: Path, top: Path | None = None) -> bool:
+    """True only when an exact-case, untracked .cjig/state/enabled exists (or unmigrated legacy .git/cjig/enabled)."""
+    hazard, _ = inspect_enabled_tracking_hazard(main_top)
+    if hazard:
         return False
-    if enabled_fp.is_file():
+    if top is not None and top.resolve() != main_top.resolve():
+        wt_hazard, _ = inspect_enabled_tracking_hazard(top)
+        if wt_hazard:
+            return False
+    cjig_dir = main_top / ".cjig"
+    sdir = cjig_dir / "state"
+    enabled_fp = sdir / "enabled"
+    if enabled_fp.exists():
+        if not enabled_fp.is_file():
+            return False
+        try:
+            if (
+                ".cjig" not in os.listdir(main_top)
+                or "state" not in os.listdir(cjig_dir)
+                or "enabled" not in os.listdir(sdir)
+            ):
+                return False
+        except OSError:
+            return False
         return True
     return (common / "cjig" / "enabled").is_file()
 
@@ -206,7 +288,7 @@ def append_state_jsonl(main_top: Path, name: str, rec: dict[str, Any]) -> None:
 
 
 def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
-    """Migrate legacy <common>/cjig/ runtime files into <main_top>/.cjig/state/ and clean up."""
+    """Migrate legacy <common>/cjig/ runtime files atomically into <main_top>/.cjig/state/ and clean up."""
     legacy_dir = common / "cjig"
     if not legacy_dir.is_dir():
         return
@@ -216,7 +298,7 @@ def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
     new_enabled = sdir / "enabled"
     if legacy_enabled.is_file():
         if not new_enabled.is_file():
-            shutil.copy2(legacy_enabled, new_enabled)
+            atomic_write_text(new_enabled, legacy_enabled.read_text(encoding="utf-8", errors="replace"))
         legacy_enabled.unlink()
 
     for jname in ("reviews.jsonl", "checks.jsonl"):
@@ -225,12 +307,12 @@ def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
             merged = read_state_jsonl(main_top, common, jname)
             nfp = sdir / jname
             if merged:
-                nfp.write_text(
+                atomic_write_text(
+                    nfp,
                     "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in merged),
-                    encoding="utf-8",
                 )
             elif not nfp.exists():
-                shutil.copy2(lfp, nfp)
+                atomic_write_text(nfp, lfp.read_text(encoding="utf-8", errors="replace"))
             lfp.unlink()
 
     ltriage = legacy_dir / "triage.json"
@@ -252,14 +334,14 @@ def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
             except json.JSONDecodeError:
                 pass
         if ldoc or not ntriage.is_file():
-            write_json(ntriage, {**ldoc, **ndoc})
+            atomic_write_text(ntriage, json.dumps({**ldoc, **ndoc}, indent=2, ensure_ascii=False) + "\n")
         ltriage.unlink()
 
     ldraft = legacy_dir / "roadmap-draft.json"
     ndraft = sdir / "roadmap-draft.json"
     if ldraft.is_file():
         if not ndraft.is_file():
-            shutil.copy2(ldraft, ndraft)
+            atomic_write_text(ndraft, ldraft.read_text(encoding="utf-8", errors="replace"))
         ldraft.unlink()
 
     lstop = legacy_dir / "stop_cache.json"
@@ -267,19 +349,19 @@ def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
     nstop = sdir / "stop_cache.json"
     if lstop.is_file() or lquick.is_file():
         scache: dict[str, Any] = {}
-        if lquick.is_file():
+        has_lquick = lquick.is_file()
+        has_lstop = lstop.is_file()
+        if has_lquick:
             qhash = lquick.read_text(encoding="utf-8", errors="ignore").strip()
             if qhash:
                 scache[str(main_top.resolve())] = qhash
-            lquick.unlink()
-        if lstop.is_file():
+        if has_lstop:
             try:
                 parsed_s = json.loads(lstop.read_text(encoding="utf-8"))
                 if isinstance(parsed_s, dict):
                     scache.update(parsed_s)
             except json.JSONDecodeError:
                 pass
-            lstop.unlink()
         if nstop.is_file():
             try:
                 parsed_ns = json.loads(nstop.read_text(encoding="utf-8"))
@@ -288,7 +370,11 @@ def migrate_legacy_git_cjig_state(main_top: Path, common: Path) -> None:
             except json.JSONDecodeError:
                 pass
         if scache or not nstop.is_file():
-            write_json(nstop, scache)
+            atomic_write_text(nstop, json.dumps(scache, indent=2, ensure_ascii=False) + "\n")
+        if has_lquick:
+            lquick.unlink()
+        if has_lstop:
+            lstop.unlink()
 
     try:
         legacy_dir.rmdir()
@@ -340,10 +426,11 @@ def ensure_worktrees_gitignore(wt_root: Path, main_top: Path, *, tracked_init: b
 
 def ensure_runtime_gitignores(main_top: Path, config: dict[str, Any] | None = None) -> None:
     """Ensure .cjig/{worktrees,state,setups}/.gitignore exist with scoped `*\n!.gitignore\n`."""
+    default_wt = (main_top / ".cjig" / "worktrees").resolve()
     wt_root = worktrees_root(main_top, config)
-    ensure_worktrees_gitignore(wt_root, main_top, tracked_init=True)
+    ensure_worktrees_gitignore(wt_root, main_top, tracked_init=(wt_root == default_wt))
     for sub in ("worktrees", "state", "setups"):
-        ensure_scoped_gitignore(main_top / ".cjig" / sub, force=True)
+        ensure_scoped_gitignore(main_top / ".cjig" / sub, main_top, tracked_init=True)
 
 
 def git_worktree_for_branch(main_top: Path, branch: str) -> Path | None:
@@ -452,8 +539,7 @@ def load_board(main_top: Path) -> tuple[str, dict[str, Any], dict[str, Any], dic
 
 
 def write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
 def matches_any(rel_posix: str, globs: list[str]) -> bool:
@@ -3839,7 +3925,12 @@ def run_code_and_test_lint(root: Path, systems_doc: dict[str, Any]) -> list[str]
                 parts = [p for p in re.split(r"[./]", spec) if p]
                 if any(p.startswith("_") and p not in {"__init__", "__future__"} for p in parts):
                     cand = "/".join(parts) + ".py"
-                    if not spec.startswith(".") and not matches_any(cand, code_globs):
+                    sibling_fp = path.parent / cand
+                    same_sys_sibling = (
+                        sibling_fp.is_file()
+                        and matches_any(sibling_fp.relative_to(root).as_posix(), code_globs)
+                    )
+                    if not spec.startswith(".") and not matches_any(cand, code_globs) and not same_sys_sibling:
                         ln = text.count("\n", 0, m.start()) + 1
                         errors.append(f"{rel}:{ln} C1: imports private module '{spec}' across system boundary")
 
@@ -4066,12 +4157,14 @@ exit 0
 """
 
 
-def install_git_hooks(main_top: Path, common: Path) -> None:
-    if is_enabled_file_tracked(main_top):
-        raise CjigError(
-            "refusing to enable checkout: '.cjig/state/enabled' is tracked in git "
-            "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
-        )
+def install_git_hooks(main_top: Path, common: Path, top: Path | None = None) -> None:
+    for check_repo in ([main_top, top] if top is not None and top.resolve() != main_top.resolve() else [main_top]):
+        hazard, detail = inspect_enabled_tracking_hazard(check_repo)
+        if hazard:
+            raise CjigError(
+                f"refusing to enable checkout: {detail} "
+                "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
+            )
     cfg_disk = main_top / ".cjig" / "config.json"
     cfg: dict[str, Any] | None = None
     if cfg_disk.is_file():
@@ -4091,9 +4184,12 @@ def install_git_hooks(main_top: Path, common: Path) -> None:
         hp.write_text(HOOK_SCRIPT, encoding="utf-8")
         hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     sdir = state_dir(main_top, create=True)
+    for existing_name in list(os.listdir(sdir)):
+        if existing_name.lower() == "enabled" and existing_name != "enabled":
+            (sdir / existing_name).unlink(missing_ok=True)
     enabled_fp = sdir / "enabled"
-    if not enabled_fp.is_file():
-        enabled_fp.write_text(dt.datetime.now(dt.timezone.utc).isoformat() + "\n", encoding="utf-8")
+    if not enabled_fp.is_file() or "enabled" not in os.listdir(sdir):
+        atomic_write_text(enabled_fp, dt.datetime.now(dt.timezone.utc).isoformat() + "\n")
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -4108,7 +4204,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
         return 0
     if event in {"post-checkout", "post-merge"}:
         setup = top / ".cjig" / "scripts" / "setup.sh"
-        if setup.is_file() and is_checkout_enabled(main_top, common):
+        if setup.is_file() and is_checkout_enabled(main_top, common, top):
             subprocess.run(["bash", str(setup)], cwd=str(top), check=False)
         return 0
     return 0
@@ -4168,7 +4264,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     for sub in ("specs", "staging", "worktrees", "state", "setups", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
     (cjig_dir / "staging" / ".gitignore").write_text(SCOPED_GITIGNORE, encoding="utf-8")
-    ensure_runtime_gitignores(top)
+    init_cfg: dict[str, Any] | None = None
+    if cfg_path.is_file():
+        try:
+            parsed_init_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_init_cfg, dict):
+                init_cfg = parsed_init_cfg
+        except json.JSONDecodeError:
+            pass
+    ensure_runtime_gitignores(top, init_cfg)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -4177,14 +4281,14 @@ def cmd_init(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     if not args.no_hooks:
-        install_git_hooks(main_top, common)
+        install_git_hooks(main_top, common, top)
     print(f"cjig: initialized {top.name} (trunk={trunk}, risk={args.risk}, archetype={args.archetype})")
     return 0
 
 
 def cmd_install_hooks(_args: argparse.Namespace) -> int:
-    _, main_top, common = find_git_roots()
-    install_git_hooks(main_top, common)
+    top, main_top, common = find_git_roots()
+    install_git_hooks(main_top, common, top)
     print(f"cjig: installed git hooks and enabled checkout at {main_top}")
     return 0
 
@@ -4578,7 +4682,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 2
 
     check_sh = top / ".cjig" / "scripts" / "check.sh"
-    if check_sh.is_file() and is_enabled_file_tracked(main_top):
+    if check_sh.is_file() and (is_enabled_file_tracked(top) or is_enabled_file_tracked(main_top)):
         die(
             "refusing to run .cjig/scripts/check.sh: '.cjig/state/enabled' is tracked in git "
             "(untrusted force-tracked opt-in marker)"

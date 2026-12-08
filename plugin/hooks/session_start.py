@@ -2,10 +2,10 @@
 """Antigravity SessionStart hook for carbon-jig.
 
 Reads workspacePaths / cwd from stdin JSON. If inside an opted-in .cjig
-repository (untracked <main_top>/.cjig/state/enabled, or unmigrated legacy
-<common_git_dir>/cjig/enabled) with active worktrees, open jobs, staged items,
-or waiting ~/.config/jig/feedback reports, injects a concise systemMessage
-orienting the session as hubnode or subnode. Never blocks startup.
+repository (exact-case untracked <main_top>/.cjig/state/enabled, or unmigrated
+legacy <common_git_dir>/cjig/enabled) with active worktrees, open jobs, staged
+items, or waiting ~/.config/jig/feedback reports, injects a concise
+systemMessage orienting the session as hubnode or subnode. Never blocks startup.
 """
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+
+from _common import is_checkout_enabled, resolve_main_top
 
 
 def resolve_repo(payload: dict) -> Path | None:
@@ -33,37 +35,6 @@ def resolve_repo(payload: dict) -> Path | None:
             if (root / ".cjig").is_dir():
                 return root
     return None
-
-
-def _resolve_main_top(top: Path, common: Path) -> Path:
-    wt_p = subprocess.run(["git", "-C", str(top), "worktree", "list", "--porcelain"], capture_output=True, text=True)
-    if wt_p.returncode == 0:
-        for ln in wt_p.stdout.splitlines():
-            if ln.startswith("worktree "):
-                cand = Path(ln[len("worktree "):].strip())
-                if cand.is_dir():
-                    return cand.resolve()
-                break
-    return common.parent.resolve()
-
-
-def _is_checkout_enabled(main_top: Path, common: Path) -> bool:
-    sdir = main_top / ".cjig" / "state"
-    if sdir.is_symlink():
-        return False
-    ls = subprocess.run(
-        ["git", "-C", str(main_top), "ls-files", "--", ".cjig/state/enabled"],
-        capture_output=True,
-        text=True,
-    )
-    if ls.returncode != 0 or ls.stdout.strip():
-        return False
-    enabled_fp = sdir / "enabled"
-    if enabled_fp.is_symlink():
-        return False
-    if enabled_fp.is_file():
-        return True
-    return (common / "cjig" / "enabled").is_file()
 
 
 def _repos_and_feedback_dirs() -> tuple[Path, Path]:
@@ -141,8 +112,8 @@ def main() -> int:
             capture_output=True, text=True, check=True,
         )
         common = Path(common_p.stdout.strip()).resolve()
-        main_top = _resolve_main_top(top, common)
-        if not _is_checkout_enabled(main_top, common):
+        main_top = resolve_main_top(top, common)
+        if not is_checkout_enabled(main_top, common, top):
             print("{}")
             return 0
         branch = subprocess.run(["git", "-C", str(top), "branch", "--show-current"], capture_output=True, text=True).stdout.strip()

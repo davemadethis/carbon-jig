@@ -21,6 +21,7 @@ from .core import (
     SCOPED_GITIGNORE,
     CjigError,
     append_state_jsonl,
+    atomic_write_text,
     compute_code_hunk_hash,
     compute_system_input_hash,
     current_branch,
@@ -33,6 +34,7 @@ from .core import (
     gate_worktree_path,
     git_show_text,
     head_sha,
+    inspect_enabled_tracking_hazard,
     is_checkout_enabled,
     is_enabled_file_tracked,
     is_paperwork_or_doc_path,
@@ -91,12 +93,14 @@ exit 0
 """
 
 
-def install_git_hooks(main_top: Path, common: Path) -> None:
-    if is_enabled_file_tracked(main_top):
-        raise CjigError(
-            "refusing to enable checkout: '.cjig/state/enabled' is tracked in git "
-            "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
-        )
+def install_git_hooks(main_top: Path, common: Path, top: Path | None = None) -> None:
+    for check_repo in ([main_top, top] if top is not None and top.resolve() != main_top.resolve() else [main_top]):
+        hazard, detail = inspect_enabled_tracking_hazard(check_repo)
+        if hazard:
+            raise CjigError(
+                f"refusing to enable checkout: {detail} "
+                "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
+            )
     cfg_disk = main_top / ".cjig" / "config.json"
     cfg: dict[str, Any] | None = None
     if cfg_disk.is_file():
@@ -116,9 +120,12 @@ def install_git_hooks(main_top: Path, common: Path) -> None:
         hp.write_text(HOOK_SCRIPT, encoding="utf-8")
         hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     sdir = state_dir(main_top, create=True)
+    for existing_name in list(os.listdir(sdir)):
+        if existing_name.lower() == "enabled" and existing_name != "enabled":
+            (sdir / existing_name).unlink(missing_ok=True)
     enabled_fp = sdir / "enabled"
-    if not enabled_fp.is_file():
-        enabled_fp.write_text(dt.datetime.now(dt.timezone.utc).isoformat() + "\n", encoding="utf-8")
+    if not enabled_fp.is_file() or "enabled" not in os.listdir(sdir):
+        atomic_write_text(enabled_fp, dt.datetime.now(dt.timezone.utc).isoformat() + "\n")
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -133,7 +140,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
         return 0
     if event in {"post-checkout", "post-merge"}:
         setup = top / ".cjig" / "scripts" / "setup.sh"
-        if setup.is_file() and is_checkout_enabled(main_top, common):
+        if setup.is_file() and is_checkout_enabled(main_top, common, top):
             subprocess.run(["bash", str(setup)], cwd=str(top), check=False)
         return 0
     return 0
@@ -193,7 +200,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     for sub in ("specs", "staging", "worktrees", "state", "setups", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
     (cjig_dir / "staging" / ".gitignore").write_text(SCOPED_GITIGNORE, encoding="utf-8")
-    ensure_runtime_gitignores(top)
+    init_cfg: dict[str, Any] | None = None
+    if cfg_path.is_file():
+        try:
+            parsed_init_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_init_cfg, dict):
+                init_cfg = parsed_init_cfg
+        except json.JSONDecodeError:
+            pass
+    ensure_runtime_gitignores(top, init_cfg)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -202,14 +217,14 @@ def cmd_init(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     if not args.no_hooks:
-        install_git_hooks(main_top, common)
+        install_git_hooks(main_top, common, top)
     print(f"cjig: initialized {top.name} (trunk={trunk}, risk={args.risk}, archetype={args.archetype})")
     return 0
 
 
 def cmd_install_hooks(_args: argparse.Namespace) -> int:
-    _, main_top, common = find_git_roots()
-    install_git_hooks(main_top, common)
+    top, main_top, common = find_git_roots()
+    install_git_hooks(main_top, common, top)
     print(f"cjig: installed git hooks and enabled checkout at {main_top}")
     return 0
 
@@ -603,7 +618,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 2
 
     check_sh = top / ".cjig" / "scripts" / "check.sh"
-    if check_sh.is_file() and is_enabled_file_tracked(main_top):
+    if check_sh.is_file() and (is_enabled_file_tracked(top) or is_enabled_file_tracked(main_top)):
         die(
             "refusing to run .cjig/scripts/check.sh: '.cjig/state/enabled' is tracked in git "
             "(untrusted force-tracked opt-in marker)"

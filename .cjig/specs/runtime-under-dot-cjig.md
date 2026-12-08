@@ -51,11 +51,11 @@ Complete the move of Carbon Jig's repo-local runtime directories out of `<common
 
 ## Touches
 
-- `src/cjig/core.py`, `src/cjig/workflow.py`, `src/cjig/repos_staging.py`, `src/cjig/roadmap.py`
+- `src/cjig/core.py`, `src/cjig/workflow.py`, `src/cjig/repos_staging.py`, `src/cjig/roadmap.py`, `src/cjig/code_test_lint.py`
 - `.cjig/cjig.py`, `plugin/templates/cjig/cjig.py`
 - `.cjig/state/.gitignore`, `.cjig/setups/.gitignore`, `plugin/templates/cjig/state/.gitignore`, `plugin/templates/cjig/setups/.gitignore`
 - `.cjig/rules/rules-tests.md`, `plugin/templates/cjig/rules/rules-tests.md`
-- `plugin/hooks/session_start.py`, `plugin/hooks/post_edit_format.py`, `plugin/hooks/stop_check.py`, `plugin/README.md`
+- `plugin/hooks/_common.py`, `plugin/hooks/session_start.py`, `plugin/hooks/pre_tool_guard.py`, `plugin/hooks/post_edit_format.py`, `plugin/hooks/stop_check.py`, `plugin/README.md`
 - `docs/engine.md`, `docs/plugin.md`
 - `tests/smoke.py`
 

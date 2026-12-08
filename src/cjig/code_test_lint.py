@@ -117,7 +117,12 @@ def run_code_and_test_lint(root: Path, systems_doc: dict[str, Any]) -> list[str]
                 parts = [p for p in re.split(r"[./]", spec) if p]
                 if any(p.startswith("_") and p not in {"__init__", "__future__"} for p in parts):
                     cand = "/".join(parts) + ".py"
-                    if not spec.startswith(".") and not matches_any(cand, code_globs):
+                    sibling_fp = path.parent / cand
+                    same_sys_sibling = (
+                        sibling_fp.is_file()
+                        and matches_any(sibling_fp.relative_to(root).as_posix(), code_globs)
+                    )
+                    if not spec.startswith(".") and not matches_any(cand, code_globs) and not same_sys_sibling:
                         ln = text.count("\n", 0, m.start()) + 1
                         errors.append(f"{rel}:{ln} C1: imports private module '{spec}' across system boundary")
 

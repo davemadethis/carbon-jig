@@ -3,9 +3,9 @@
 
 Runs .cjig/scripts/check.sh (quick level) ONLY when:
 1. terminationReason == "NO_TOOL_CALL" and not continuationActive (no infinite loops!)
-2. .git/cjig/enabled exists in the checkout
-3. The working tree hash changed since the last passing quick check (and isn't
-   solely board/staging paperwork).
+2. Exact-case untracked <main_top>/.cjig/state/enabled exists (or unmigrated legacy <common>/cjig/enabled)
+3. The working tree hash changed since the last passing quick check cached in
+   <main_top>/.cjig/state/stop_cache.json.
 """
 from __future__ import annotations
 
@@ -17,10 +17,43 @@ import sys
 import tempfile
 from pathlib import Path
 
+from _common import atomic_write_json, ensure_runtime_state_dir, is_checkout_enabled, resolve_main_top
+
 
 def allow() -> int:
     print(json.dumps({"decision": "allow"}))
     return 0
+
+
+def _load_stop_cache(main_top: Path, common: Path, gitdir: Path, repo_key: str) -> dict[str, str]:
+    cache: dict[str, str] = {}
+    for fp in (common / "cjig" / "stop_cache.json", main_top / ".cjig" / "state" / "stop_cache.json"):
+        if fp.is_file():
+            try:
+                doc = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(doc, dict):
+                    for k, v in doc.items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            cache[k] = v
+            except Exception:
+                pass
+    if repo_key not in cache:
+        legacy_qp = gitdir / "cjig" / "quick-passed"
+        if legacy_qp.is_file():
+            try:
+                qval = legacy_qp.read_text(encoding="utf-8").strip()
+                if qval:
+                    cache[repo_key] = qval
+            except Exception:
+                pass
+    return cache
+
+
+def _record_stop_cache_pass(main_top: Path, common: Path, gitdir: Path, repo_key: str, tree_hash: str) -> None:
+    sdir = ensure_runtime_state_dir(main_top)
+    fresh = _load_stop_cache(main_top, common, gitdir, repo_key)
+    fresh[repo_key] = tree_hash
+    atomic_write_json(sdir / "stop_cache.json", fresh)
 
 
 def compute_worktree_hash(top: Path, git_dir: Path) -> str:
@@ -67,26 +100,26 @@ def main() -> int:
     if common_p.returncode != 0 or gitdir_p.returncode != 0:
         return allow()
 
-    common = Path(common_p.stdout.strip())
-    gitdir = Path(gitdir_p.stdout.strip())
-    if not (common / "cjig" / "enabled").is_file():
+    common = Path(common_p.stdout.strip()).resolve()
+    gitdir = Path(gitdir_p.stdout.strip()).resolve()
+    main_top = resolve_main_top(repo, common)
+    if not is_checkout_enabled(main_top, common, repo):
         return allow()
 
     check_sh = repo / ".cjig" / "scripts" / "check.sh"
     if not check_sh.is_file():
         return allow()
 
-    state_dir = gitdir / "cjig"
-    state_dir.mkdir(parents=True, exist_ok=True)
-    stamp_fp = state_dir / "quick-passed"
+    repo_key = str(repo.resolve())
+    cache = _load_stop_cache(main_top, common, gitdir, repo_key)
     tree_hash = compute_worktree_hash(repo, gitdir)
-    if tree_hash and stamp_fp.is_file() and stamp_fp.read_text(encoding="utf-8").strip() == tree_hash:
+    if tree_hash and cache.get(repo_key) == tree_hash:
         return allow()
 
     proc = subprocess.run(["bash", str(check_sh)], cwd=str(repo), capture_output=True, text=True)
     if proc.returncode == 0:
         if tree_hash:
-            stamp_fp.write_text(tree_hash + "\n", encoding="utf-8")
+            _record_stop_cache_pass(main_top, common, gitdir, repo_key, tree_hash)
         return allow()
 
     output = "\n".join((proc.stderr or proc.stdout).strip().splitlines()[-30:])

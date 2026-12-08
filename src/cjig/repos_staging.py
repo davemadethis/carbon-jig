@@ -13,7 +13,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
-from .core import CjigError, die, find_git_roots, run_git, write_json
+from .core import CjigError, die, find_git_roots, run_git, state_dir, write_json
 
 KINDS = (
     "spec",
@@ -664,14 +664,12 @@ def batch_order(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list
     return ordered, cycles, cycle_blocked
 
 
-def _triage_path(common: Path) -> Path:
-    d = common / "cjig"
-    d.mkdir(parents=True, exist_ok=True)
-    return d / "triage.json"
-
-
-def load_triage(common: Path) -> dict[str, dict[str, Any]]:
-    tp = _triage_path(common)
+def load_triage(main_top: Path, common: Path | None = None) -> dict[str, dict[str, Any]]:
+    tp = state_dir(main_top, create=False) / "triage.json"
+    if not tp.is_file() and common is not None:
+        legacy_tp = common / "cjig" / "triage.json"
+        if legacy_tp.is_file():
+            tp = legacy_tp
     if not tp.is_file():
         return {}
     try:
@@ -681,8 +679,8 @@ def load_triage(common: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
-def save_triage(common: Path, data: dict[str, dict[str, Any]]) -> None:
-    write_json(_triage_path(common), data)
+def save_triage(main_top: Path, data: dict[str, dict[str, Any]]) -> None:
+    write_json(state_dir(main_top, create=True) / "triage.json", data)
 
 
 def extract_spec_headers(spec_text: str) -> dict[str, Any]:
@@ -981,7 +979,7 @@ def cmd_staging(
         return 0
 
     _, main_top, common = find_git_roots()
-    triage = load_triage(common)
+    triage = load_triage(main_top, common)
 
     if action == "conclude" or args.conclude:
         target_arg = args.conclude or (args.files[0] if args.files else "")
@@ -993,7 +991,7 @@ def cmd_staging(
             "about": args.about.strip(),
             "ts": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
-        save_triage(common, triage)
+        save_triage(main_top, triage)
         print(f"cjig: marked '{item['name']}' concluded ({args.about.strip()})")
         return 0
 
@@ -1027,7 +1025,7 @@ def cmd_staging(
         _unlink_staged_file(main_top, item["path"])
         if item["name"] in triage:
             triage.pop(item["name"], None)
-            save_triage(common, triage)
+            save_triage(main_top, triage)
         reason_sfx = f" — {args.reason}" if args.reason else ""
         print(f"cjig: dropped '{item['name']}'{reason_sfx}")
         return 0
@@ -1085,7 +1083,7 @@ def cmd_staging(
             _unlink_staged_file(main_top, item["path"])
             if item["name"] in triage:
                 triage.pop(item["name"], None)
-                save_triage(common, triage)
+                save_triage(main_top, triage)
             print(f"cjig: resolved {item['kind']} '{item['name']}'")
             return 0
 
@@ -1126,7 +1124,7 @@ def cmd_staging(
         _unlink_staged_file(main_top, item["path"])
         if item["name"] in triage:
             triage.pop(item["name"], None)
-            save_triage(common, triage)
+            save_triage(main_top, triage)
 
         if item["kind"] == "spec" and on_spec_resolved is not None:
             on_spec_resolved(main_top, item["name"], dst_path.stem, after_stems, dry_run=False)

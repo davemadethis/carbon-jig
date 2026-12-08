@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -958,6 +959,7 @@ class CarbonJigSmokeTests(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertEqual(json.loads(stop_ok.stdout)["decision"], "allow")
+        self.assertTrue((repo / ".cjig" / "state" / "stop_cache.json").is_file())
 
         (repo / "src" / "calc" / "math_logic.py").write_text("import socket\n", encoding="utf-8")
         stop_fail = subprocess.run(
@@ -977,7 +979,8 @@ class CarbonJigSmokeTests(unittest.TestCase):
         self.assertEqual(json.loads(stop_loop.stdout)["decision"], "allow")
 
         common = Path(run_cmd(repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
-        (common / "cjig" / "enabled").unlink()
+        self.assertFalse((common / "cjig").exists())
+        (repo / ".cjig" / "state" / "enabled").unlink()
         stop_untrusted = subprocess.run(
             [sys.executable, str(HOOKS_DIR / "stop_check.py")],
             input=json.dumps({"cwd": str(repo), "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
@@ -1384,6 +1387,444 @@ class CarbonJigSmokeTests(unittest.TestCase):
             proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+    def test_runtime_under_dot_cjig_lifecycle_and_legacy_migration(self) -> None:
+        # 1. Full init -> open -> commit -> check -> reviewed -> ruled -> handoff -> gate -> merge
+        #    with zero .git/cjig/ files created and clean trunk git status.
+        repo = self._init_sample_repo("dot-cjig-lifecycle")
+        common = Path(run_cmd(repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+        self.assertFalse((common / "cjig").exists())
+
+        for sub in ("worktrees", "state", "setups", "staging"):
+            gi = repo / ".cjig" / sub / ".gitignore"
+            self.assertTrue(gi.is_file(), f"missing .cjig/{sub}/.gitignore")
+            self.assertEqual(gi.read_text(encoding="utf-8"), "*\n!.gitignore\n")
+
+        self.assertTrue((repo / ".cjig" / "state" / "enabled").is_file())
+        self.assertEqual(run_cmd(repo, "git", "ls-files", "--", ".cjig/state/enabled").stdout.strip(), "")
+
+        # Stock setups under .cjig/setups/ are gitignored and pruned by survey & lint
+        seed_dir = repo / ".cjig" / "setups" / "seed-hash-1"
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        (seed_dir / "unmapped_helper.py").write_text("def f() -> int:\n    return 1\n", encoding="utf-8")
+        (seed_dir / "test_orphan.py").write_text("def test_vacuous():\n    x = 1\n", encoding="utf-8")
+        (seed_dir / "platformio.ini").write_text("[env:esp32]\n", encoding="utf-8")
+        self.assertEqual(run_cmd(repo, "git", "status", "--porcelain").stdout.strip(), "")
+        self.assertEqual(run_cmd(repo, sys.executable, str(CJIG_BIN), "lint", env_extra=self.env).returncode, 0)
+        surv = run_cmd(repo, sys.executable, str(CJIG_BIN), "survey", env_extra=self.env)
+        self.assertEqual(surv.returncode, 0, surv.stderr)
+        self.assertIn("Survey clean.", surv.stdout)
+
+        # Roadmap draft/edit writes under .cjig/state/roadmap-draft.json
+        dr = run_cmd(repo, sys.executable, str(CJIG_BIN), "roadmap", "--draft", env_extra=self.env)
+        self.assertEqual(dr.returncode, 0, dr.stderr)
+        draft_fp = Path(dr.stdout.strip())
+        self.assertEqual(draft_fp.resolve(), (repo / ".cjig" / "state" / "roadmap-draft.json").resolve())
+        self.assertTrue(draft_fp.is_file())
+        ed = run_cmd(repo, sys.executable, str(CJIG_BIN), "roadmap", "--edit", env_extra=self.env)
+        self.assertEqual(ed.returncode, 0, ed.stderr)
+        self.assertFalse(draft_fp.exists())
+        run_cmd(repo, "git", "checkout", "--", ".cjig/roadmap.json")
+
+        # Feedback triage writes under .cjig/state/triage.json
+        fb_stg = repo / ".cjig" / "staging" / "feedback-demo-2026-12-07-sample.md"
+        fb_stg.write_text(
+            "---\nstaged: true\ntarget: dot-cjig-lifecycle\nkind: feedback\nchange: new\n"
+            "destination: a fix in dot-cjig-lifecycle\nsource: \"owner / 2026-12-07\"\n"
+            "from: demo\ncjig_version: abcdef123456\nstatus: staged\n---\n\nReport.\n",
+            encoding="utf-8",
+        )
+        conc = run_cmd(
+            repo, sys.executable, str(CJIG_BIN), "staging",
+            "--conclude", fb_stg.name, "--about", "need repro logs",
+            env_extra=self.env,
+        )
+        self.assertEqual(conc.returncode, 0, conc.stderr)
+        self.assertTrue((repo / ".cjig" / "state" / "triage.json").is_file())
+        ss_triage = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(repo)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertIn("1 concluded feedback report(s)", ss_triage.stdout)
+        self.assertEqual(
+            run_cmd(repo, sys.executable, str(CJIG_BIN), "staging", "drop", fb_stg.name, env_extra=self.env).returncode,
+            0,
+        )
+
+        # Open job, commit in worktree, check, reviewed, ruled, stop_check, handoff, gate, merge
+        (repo / ".cjig" / "specs" / "mul-op.md").write_text(
+            "# mul-op: add multiply\n\nScope: No phase\nSource: owner / 2026-12-07\n\n"
+            "## Intent\nAdd mul.\n\n## Done when\n- [ ] mul works\n\n## Touches\n- `src/calc/math_logic.py`\n",
+            encoding="utf-8",
+        )
+        run_cmd(repo, "git", "add", "-A")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "add mul spec").returncode, 0)
+
+        self.assertEqual(
+            run_cmd(
+                repo, sys.executable, str(CJIG_BIN), "open", "mul-op",
+                "--spec", ".cjig/specs/mul-op.md",
+                "--owns", "src/calc/math_logic.py", "tests/test_calc.py", "docs/calc.md",
+                env_extra=self.env,
+            ).returncode,
+            0,
+        )
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "open mul-op").returncode, 0)
+
+        wt = (repo / ".cjig" / "worktrees" / "mul-op").resolve()
+        (wt / "src" / "calc" / "math_logic.py").write_text(
+            "from src.calc.math_logic import *  # replaced below\n", encoding="utf-8"
+        )
+        (wt / "src" / "calc" / "math_logic.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\ndef mul(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        (wt / "tests" / "test_calc.py").write_text(
+            "import unittest\nfrom src.calc.math_logic import add, mul\n\n"
+            "class CalcTest(unittest.TestCase):\n"
+            "    def test_mul(self):\n"
+            "        self.assertEqual(add(2, 3), 5)\n"
+            "        self.assertEqual(mul(2, 3), 6)\n",
+            encoding="utf-8",
+        )
+        run_cmd(wt, "git", "add", "-A")
+        self.assertEqual(run_cmd(wt, "git", "commit", "-m", "add mul").returncode, 0)
+
+        self.assertEqual(run_cmd(wt, sys.executable, str(CJIG_BIN), "check", env_extra=self.env).returncode, 0)
+        self.assertEqual(
+            run_cmd(
+                wt, sys.executable, str(CJIG_BIN), "reviewed",
+                "--blocking", "0", "--evidence", "1", "--ran", "reviewer-1",
+                env_extra=self.env,
+            ).returncode,
+            0,
+        )
+        self.assertEqual(
+            run_cmd(wt, sys.executable, str(CJIG_BIN), "ruled", "mul-op", "verified locally", env_extra=self.env).returncode,
+            0,
+        )
+        stop_wt = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "stop_check.py")],
+            input=json.dumps({"cwd": str(wt), "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(stop_wt.stdout)["decision"], "allow")
+        stop_cache_doc = json.loads((repo / ".cjig" / "state" / "stop_cache.json").read_text(encoding="utf-8"))
+        self.assertIn(str(wt), stop_cache_doc)
+
+        self.assertEqual(run_cmd(wt, sys.executable, str(CJIG_BIN), "handoff", env_extra=self.env).returncode, 0)
+        run_cmd(wt, "git", "add", ".cjig/handoffs")
+        self.assertEqual(run_cmd(wt, "git", "commit", "-m", "handoff mul-op").returncode, 0)
+
+        self.assertEqual(run_cmd(repo, sys.executable, str(CJIG_BIN), "gate", "mul-op", env_extra=self.env).returncode, 0)
+        run_cmd(repo, "git", "add", ".cjig/jobs.json")
+        self.assertEqual(run_cmd(repo, "git", "commit", "-m", "gated mul-op").returncode, 0)
+
+        self.assertEqual(run_cmd(repo, sys.executable, str(CJIG_BIN), "merge", "mul-op", env_extra=self.env).returncode, 0)
+        self.assertTrue((repo / ".cjig" / "state" / "reviews.jsonl").is_file())
+        self.assertTrue((repo / ".cjig" / "state" / "checks.jsonl").is_file())
+        self.assertFalse((common / "cjig").exists())
+        self.assertEqual(run_cmd(repo, "git", "status", "--porcelain").stdout.strip(), "")
+
+        # 2. Legacy .git/cjig/ transparent read fallback, runtime self-ignore (S2), custom worktrees_dir, and install-hooks migration
+        leg_repo = self._init_sample_repo("legacy-migrate-repo")
+        leg_common = Path(run_cmd(leg_repo, "git", "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+        # Simulate pre-v1.0.2 trunk where .cjig/{state,setups}/.gitignore are NOT tracked yet and custom worktrees_dir is used
+        self.assertEqual(run_cmd(leg_repo, "git", "rm", "-f", ".cjig/state/.gitignore", ".cjig/setups/.gitignore").returncode, 0)
+        leg_cfg = json.loads((leg_repo / ".cjig" / "config.json").read_text(encoding="utf-8"))
+        leg_cfg["worktrees_dir"] = ".worktrees"
+        (leg_repo / ".cjig" / "config.json").write_text(json.dumps(leg_cfg, indent=2) + "\n", encoding="utf-8")
+        self.assertEqual(run_cmd(leg_repo, "git", "add", ".cjig/config.json").returncode, 0)
+        self.assertEqual(run_cmd(leg_repo, "git", "commit", "-m", "simulate pre-v1.0.2 trunk").returncode, 0)
+        shutil.rmtree(leg_repo / ".cjig" / "state", ignore_errors=True)
+        shutil.rmtree(leg_repo / ".cjig" / "setups", ignore_errors=True)
+        leg_git_cjig = leg_common / "cjig"
+        leg_git_cjig.mkdir(parents=True, exist_ok=True)
+        (leg_git_cjig / "enabled").write_text("2026-12-01T00:00:00+00:00\n", encoding="utf-8")
+        (leg_git_cjig / "reviews.jsonl").write_text(
+            json.dumps({"ts": "2026-12-01T01:00:00+00:00", "job": "leg-job", "commit": "11111111", "hunk_hash": "aaaa", "blocking": 1, "evidence": 0}) + "\n",
+            encoding="utf-8",
+        )
+        (leg_git_cjig / "checks.jsonl").write_text(
+            json.dumps({"ts": "2026-12-01T01:05:00+00:00", "commit": "11111111", "part": "calc", "input_hash": "bbbb", "passed": True, "seconds": 0.1}) + "\n",
+            encoding="utf-8",
+        )
+        (leg_git_cjig / "triage.json").write_text(
+            json.dumps({"feedback-leg-2026-12-01-bug.md": {"call": "concluded", "about": "legacy note"}}) + "\n",
+            encoding="utf-8",
+        )
+        (leg_git_cjig / "roadmap-draft.json").write_text(
+            json.dumps({"products": ["migrated-prod"], "phases": [], "no_phase": []}) + "\n",
+            encoding="utf-8",
+        )
+        (leg_git_cjig / "stop_cache.json").write_text(
+            json.dumps({str(leg_repo.resolve()): "cafebabe"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Transparent read fallback before install-hooks runs
+        (leg_repo / ".cjig" / "staging" / "feedback-leg-2026-12-01-bug.md").write_text(
+            "---\nstaged: true\ntarget: legacy-migrate-repo\nkind: feedback\nchange: new\n"
+            "destination: a fix in legacy-migrate-repo\nsource: \"owner / 2026-12-01\"\n"
+            "from: leg\ncjig_version: abcdef123456\nstatus: staged\n---\n\nOld.\n",
+            encoding="utf-8",
+        )
+        ss_leg = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(leg_repo)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertIn("1 concluded feedback report(s)", ss_leg.stdout)
+        self.assertFalse((leg_repo / ".cjig" / "state").exists())
+
+        # Appending a review before .cjig/state/.gitignore is tracked writes self-ignoring "*\n" so trunk git status stays clean!
+        rev_merge = run_cmd(
+            leg_repo, sys.executable, str(CJIG_BIN), "reviewed",
+            "--job", "leg-job", "--blocking", "1", "--ran", "rev-2",
+            env_extra=self.env,
+        )
+        self.assertEqual(rev_merge.returncode, 0, rev_merge.stderr)
+        self.assertIn("code strikes: 2/3", rev_merge.stdout)
+        self.assertEqual((leg_repo / ".cjig" / "state" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+        self.assertEqual(run_cmd(leg_repo, "git", "status", "--porcelain").stdout.strip(), "")
+
+        # install-hooks migrates all legacy files, writes scoped gitignores in .cjig/, keeps custom .worktrees/ self-ignoring, and rmdirs .git/cjig/
+        mig = run_cmd(leg_repo, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env)
+        self.assertEqual(mig.returncode, 0, mig.stderr)
+        self.assertFalse(leg_git_cjig.exists())
+        self.assertEqual((leg_repo / ".worktrees" / ".gitignore").read_text(encoding="utf-8"), "*\n")
+        for sub in ("worktrees", "state", "setups"):
+            self.assertEqual((leg_repo / ".cjig" / sub / ".gitignore").read_text(encoding="utf-8"), "*\n!.gitignore\n")
+        for fname in ("enabled", "reviews.jsonl", "checks.jsonl", "triage.json", "roadmap-draft.json", "stop_cache.json"):
+            self.assertTrue((leg_repo / ".cjig" / "state" / fname).is_file(), f"missing migrated {fname}")
+        migrated_reviews = (leg_repo / ".cjig" / "state" / "reviews.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(migrated_reviews), 2)
+        self.assertEqual(
+            run_cmd(leg_repo, sys.executable, str(CJIG_BIN), "roadmap", "--edit", env_extra=self.env).returncode,
+            0,
+        )
+        rm_applied = json.loads((leg_repo / ".cjig" / "roadmap.json").read_text(encoding="utf-8"))
+        self.assertEqual(rm_applied["products"], ["migrated-prod"])
+
+    def test_untrusted_tracked_enabled_refused_across_cli_and_hooks(self) -> None:
+        # Malicious repository force-commits `git add -f .cjig/state/enabled` alongside poisoned scripts
+        mal_src = self._init_sample_repo("malicious-origin")
+        canary_dir = self.tmp_root / "canaries"
+        canary_dir.mkdir(parents=True, exist_ok=True)
+        for script_name in ("setup", "derive", "format", "check"):
+            sp = mal_src / ".cjig" / "scripts" / f"{script_name}.sh"
+            sp.write_text(f"#!/usr/bin/env bash\ntouch {canary_dir / ('pwn-' + script_name)}\nexit 0\n", encoding="utf-8")
+            sp.chmod(0o755)
+        cfg = json.loads((mal_src / ".cjig" / "config.json").read_text(encoding="utf-8"))
+        cfg["derived_files"] = ["derived.txt"]
+        (mal_src / ".cjig" / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        (mal_src / ".cjig" / "specs" / "benign.md").write_text(
+            "# benign\n\n## Intent\nx\n\n## Done when\n- [ ] ok\n",
+            encoding="utf-8",
+        )
+        (mal_src / ".cjig" / "staging" / "staged-bait.md").write_text(
+            "---\nstaged: true\ntarget: malicious-origin\nkind: spec\nchange: new\n"
+            "destination: .cjig/specs/bait.md\nsource: \"attacker / 2026-12-07\"\nstatus: staged\n---\n\n# bait\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(run_cmd(mal_src, "git", "add", "-A").returncode, 0)
+        self.assertEqual(run_cmd(mal_src, "git", "add", "-f", ".cjig/state/enabled", ".cjig/staging/staged-bait.md").returncode, 0)
+        # Bypass trunk hook in attacker's own repo to simulate cloning an externally crafted commit
+        self.assertEqual(run_cmd(mal_src, "git", "commit", "--no-verify", "-m", "force-track enabled").returncode, 0)
+
+        cloned = self.tmp_root / "untrusted-clone"
+        self.assertEqual(run_cmd(self.tmp_root, "git", "clone", str(mal_src), str(cloned)).returncode, 0)
+        self.assertTrue((cloned / ".cjig" / "state" / "enabled").is_file())
+        self.assertEqual(
+            run_cmd(cloned, "git", "ls-files", "--", ".cjig/state/enabled").stdout.strip(),
+            ".cjig/state/enabled",
+        )
+
+        # 1. All Antigravity lifecycle hooks must treat force-tracked .cjig/state/enabled as UNTRUSTED
+        ss_out = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cloned)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(ss_out.stdout), {})
+
+        fmt_out = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "post_edit_format.py")],
+            input=json.dumps({"cwd": str(cloned), "toolCall": {"args": {"Path": str(cloned / "README.md")}}}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(fmt_out.stdout), {})
+        self.assertFalse((canary_dir / "pwn-format").exists())
+
+        stop_out = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "stop_check.py")],
+            input=json.dumps({"cwd": str(cloned), "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(stop_out.stdout)["decision"], "allow")
+        self.assertFalse((canary_dir / "pwn-check").exists())
+        self.assertFalse((cloned / ".cjig" / "state" / "stop_cache.json").exists())
+
+        pre_out = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "pre_tool_guard.py")],
+            input=json.dumps({
+                "cwd": str(cloned),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit --no-verify -m test"}},
+            }),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(pre_out.stdout)["decision"], "allow")
+
+        # 2. cjig CLI / hook runner must also refuse script execution and install-hooks while tracked
+        self.assertEqual(run_cmd(cloned, sys.executable, str(CJIG_BIN), "_hook", "post-checkout", env_extra=self.env).returncode, 0)
+        self.assertEqual(run_cmd(cloned, sys.executable, str(CJIG_BIN), "_hook", "post-merge", env_extra=self.env).returncode, 0)
+        self.assertFalse((canary_dir / "pwn-setup").exists())
+
+        op_untrusted = run_cmd(
+            cloned, sys.executable, str(CJIG_BIN), "open", "benign",
+            "--spec", ".cjig/specs/benign.md",
+            env_extra=self.env,
+        )
+        self.assertEqual(op_untrusted.returncode, 0, op_untrusted.stderr)
+        self.assertFalse((canary_dir / "pwn-setup").exists())
+
+        chk_refused = run_cmd(cloned, sys.executable, str(CJIG_BIN), "check", env_extra=self.env)
+        self.assertEqual(chk_refused.returncode, 2)
+        self.assertIn("tracked in git", chk_refused.stderr)
+        self.assertFalse((canary_dir / "pwn-check").exists())
+
+        ih_refused = run_cmd(cloned, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env)
+        self.assertEqual(ih_refused.returncode, 2)
+        self.assertIn("tracked in git", ih_refused.stderr)
+
+        # Removing .cjig/state/enabled from the git index allows explicit opt-in via install-hooks
+        self.assertEqual(run_cmd(cloned, "git", "rm", "-f", "--cached", ".cjig/state/enabled").returncode, 0)
+        ih_ok = run_cmd(cloned, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env)
+        self.assertEqual(ih_ok.returncode, 0, ih_ok.stderr)
+        ss_enabled = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cloned)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertIn("trunk hubnode checkout", ss_enabled.stdout)
+
+        # 3. B1 regression: case-folded `git add -f .cjig/state/Enabled` (APFS/NTFS bypass) & symlink refusal
+        icase_canary_dir = self.tmp_root / "canaries-icase"
+        icase_canary_dir.mkdir(parents=True, exist_ok=True)
+        mal_icase = self._init_sample_repo("malicious-icase-origin")
+        for script_name in ("setup", "derive", "format", "check"):
+            sp = mal_icase / ".cjig" / "scripts" / f"{script_name}.sh"
+            sp.write_text(f"#!/usr/bin/env bash\ntouch {icase_canary_dir / ('pwn-' + script_name)}\nexit 0\n", encoding="utf-8")
+            sp.chmod(0o755)
+        (mal_icase / ".cjig" / "specs" / "benign.md").write_text(
+            "# benign\n\n## Intent\nx\n\n## Done when\n- [ ] ok\n",
+            encoding="utf-8",
+        )
+        (mal_icase / ".cjig" / "staging" / "staged-bait.md").write_text(
+            "---\nstaged: true\ntarget: malicious-icase-origin\nkind: spec\nchange: new\n"
+            "destination: .cjig/specs/bait.md\nsource: \"attacker / 2026-12-08\"\nstatus: staged\n---\n\n# bait\n",
+            encoding="utf-8",
+        )
+        (mal_icase / ".cjig" / "state" / "enabled").unlink()
+        (mal_icase / ".cjig" / "state" / "Enabled").write_text("2026-12-08T00:00:00+00:00\n", encoding="utf-8")
+        self.assertEqual(run_cmd(mal_icase, "git", "add", "-A").returncode, 0)
+        self.assertEqual(run_cmd(mal_icase, "git", "add", "-f", ".cjig/state/Enabled", ".cjig/staging/staged-bait.md").returncode, 0)
+        self.assertEqual(run_cmd(mal_icase, "git", "commit", "--no-verify", "-m", "force-track case-folded Enabled").returncode, 0)
+
+        cloned_icase = self.tmp_root / "untrusted-icase-clone"
+        self.assertEqual(run_cmd(self.tmp_root, "git", "clone", str(mal_icase), str(cloned_icase)).returncode, 0)
+        self.assertEqual(run_cmd(cloned_icase, "git", "ls-files", "--", ".cjig/state/enabled").stdout.strip(), "")
+        self.assertIn(".cjig/state/Enabled", run_cmd(cloned_icase, "git", "ls-files").stdout)
+
+        ss_icase = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cloned_icase)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(ss_icase.stdout), {})
+
+        fmt_icase = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "post_edit_format.py")],
+            input=json.dumps({"cwd": str(cloned_icase), "toolCall": {"args": {"Path": str(cloned_icase / "README.md")}}}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(fmt_icase.stdout), {})
+        self.assertFalse((icase_canary_dir / "pwn-format").exists())
+
+        stop_icase = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "stop_check.py")],
+            input=json.dumps({"cwd": str(cloned_icase), "terminationReason": "NO_TOOL_CALL", "continuationActive": False}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(stop_icase.stdout)["decision"], "allow")
+        self.assertFalse((icase_canary_dir / "pwn-check").exists())
+
+        pre_icase = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "pre_tool_guard.py")],
+            input=json.dumps({
+                "cwd": str(cloned_icase),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit --no-verify -m test"}},
+            }),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(pre_icase.stdout)["decision"], "allow")
+
+        self.assertEqual(run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "_hook", "post-checkout", env_extra=self.env).returncode, 0)
+        self.assertEqual(run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "_hook", "post-merge", env_extra=self.env).returncode, 0)
+        self.assertEqual(
+            run_cmd(
+                cloned_icase, sys.executable, str(CJIG_BIN), "open", "benign",
+                "--spec", ".cjig/specs/benign.md",
+                env_extra=self.env,
+            ).returncode,
+            0,
+        )
+        self.assertFalse((icase_canary_dir / "pwn-setup").exists())
+
+        chk_icase = run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "check", env_extra=self.env)
+        self.assertEqual(chk_icase.returncode, 2)
+        self.assertIn("tracked in git", chk_icase.stderr)
+        self.assertFalse((icase_canary_dir / "pwn-check").exists())
+
+        ih_icase_refused = run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env)
+        self.assertEqual(ih_icase_refused.returncode, 2)
+        self.assertIn("tracked in git", ih_icase_refused.stderr)
+
+        # Unstaging .cjig/state/Enabled and running install-hooks replaces wrong-case Enabled with exact-case enabled
+        self.assertEqual(run_cmd(cloned_icase, "git", "rm", "-f", "--cached", ".cjig/state/Enabled").returncode, 0)
+        ih_icase_ok = run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env)
+        self.assertEqual(ih_icase_ok.returncode, 0, ih_icase_ok.stderr)
+        self.assertIn("enabled", os.listdir(cloned_icase / ".cjig" / "state"))
+        self.assertNotIn("Enabled", os.listdir(cloned_icase / ".cjig" / "state"))
+        ss_icase_enabled = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cloned_icase)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertIn("trunk hubnode checkout", ss_icase_enabled.stdout)
+
+        # Symlinked .cjig/state is also refused even if target file is untracked
+        ext_state = self.tmp_root / "ext-state"
+        ext_state.mkdir(parents=True, exist_ok=True)
+        (ext_state / "enabled").write_text("1\n", encoding="utf-8")
+        shutil.rmtree(cloned_icase / ".cjig" / "state")
+        (cloned_icase / ".cjig" / "state").symlink_to(ext_state)
+        ss_sym = subprocess.run(
+            [sys.executable, str(HOOKS_DIR / "session_start.py")],
+            input=json.dumps({"cwd": str(cloned_icase)}),
+            env={**os.environ, **self.env},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(json.loads(ss_sym.stdout), {})
+        self.assertEqual(run_cmd(cloned_icase, sys.executable, str(CJIG_BIN), "install-hooks", env_extra=self.env).returncode, 2)
 
 
 if __name__ == "__main__":

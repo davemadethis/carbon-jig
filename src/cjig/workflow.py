@@ -18,11 +18,15 @@ from typing import Any
 from .code_test_lint import check_worktree_globber_hazards, detect_t4_assertion_shrink, run_code_and_test_lint
 from .core import (
     CJIG_LAYOUT_VERSION,
+    SCOPED_GITIGNORE,
     CjigError,
+    append_state_jsonl,
+    atomic_write_text,
     compute_code_hunk_hash,
     compute_system_input_hash,
     current_branch,
     die,
+    ensure_runtime_gitignores,
     ensure_worktrees_gitignore,
     file_safe_job_name,
     find_git_roots,
@@ -30,11 +34,18 @@ from .core import (
     gate_worktree_path,
     git_show_text,
     head_sha,
+    inspect_enabled_tracking_hazard,
+    is_checkout_enabled,
+    is_enabled_file_tracked,
     is_paperwork_or_doc_path,
+    iter_repo_files,
     job_worktree_path,
     load_board,
     matches_any,
+    migrate_legacy_git_cjig_state,
+    read_state_jsonl,
     run_git,
+    state_dir,
     touched_systems_for_paths,
     validate_job_name_for_open,
     worktrees_root,
@@ -63,7 +74,8 @@ HOOK_SCRIPT = """#!/usr/bin/env bash
 set -u
 top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
-main_top=$(dirname "$common")
+main_top=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p;q')
+[ -n "$main_top" ] || main_top=$(dirname "$common")
 trunk="main"
 if [ -f "$main_top/.cjig/config.json" ]; then
   trunk=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("trunk","main"))' "$main_top/.cjig/config.json" 2>/dev/null || echo main)
@@ -81,40 +93,39 @@ exit 0
 """
 
 
-def _state_dir(common: Path) -> Path:
-    d = common / "cjig"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def install_git_hooks(main_top: Path, common: Path, top: Path | None = None) -> None:
+    for check_repo in ([main_top, top] if top is not None and top.resolve() != main_top.resolve() else [main_top]):
+        hazard, detail = inspect_enabled_tracking_hazard(check_repo)
+        if hazard:
+            raise CjigError(
+                f"refusing to enable checkout: {detail} "
+                "(remove it from the index with 'git rm --cached .cjig/state/enabled')"
+            )
+    cfg_disk = main_top / ".cjig" / "config.json"
+    cfg: dict[str, Any] | None = None
+    if cfg_disk.is_file():
+        try:
+            parsed_cfg = json.loads(cfg_disk.read_text(encoding="utf-8"))
+            if isinstance(parsed_cfg, dict):
+                cfg = parsed_cfg
+        except json.JSONDecodeError:
+            pass
+    ensure_runtime_gitignores(main_top, cfg)
+    migrate_legacy_git_cjig_state(main_top, common)
 
-
-def _append_jsonl(path: Path, rec: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fp:
-        fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for ln in path.read_text(encoding="utf-8").splitlines():
-        if ln.strip():
-            try:
-                out.append(json.loads(ln))
-            except json.JSONDecodeError:
-                pass
-    return out
-
-
-def install_git_hooks(top: Path, common: Path) -> None:
     hooks_dir = common / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     for name in ("pre-commit", "post-checkout", "post-merge"):
         hp = hooks_dir / name
         hp.write_text(HOOK_SCRIPT, encoding="utf-8")
         hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    state = _state_dir(common)
-    (state / "enabled").write_text(dt.datetime.now(dt.timezone.utc).isoformat() + "\n", encoding="utf-8")
+    sdir = state_dir(main_top, create=True)
+    for existing_name in list(os.listdir(sdir)):
+        if existing_name.lower() == "enabled" and existing_name != "enabled":
+            (sdir / existing_name).unlink(missing_ok=True)
+    enabled_fp = sdir / "enabled"
+    if not enabled_fp.is_file() or "enabled" not in os.listdir(sdir):
+        atomic_write_text(enabled_fp, dt.datetime.now(dt.timezone.utc).isoformat() + "\n")
 
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -129,14 +140,14 @@ def cmd_hook(args: argparse.Namespace) -> int:
         return 0
     if event in {"post-checkout", "post-merge"}:
         setup = top / ".cjig" / "scripts" / "setup.sh"
-        if setup.is_file() and (common / "cjig" / "enabled").exists():
+        if setup.is_file() and is_checkout_enabled(main_top, common, top):
             subprocess.run(["bash", str(setup)], cwd=str(top), check=False)
         return 0
     return 0
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    top, _, common = find_git_roots()
+    top, main_top, common = find_git_roots()
     cjig_dir = top / ".cjig"
     plugin_root = Path(os.environ.get("CARBON_JIG_TEMPLATE_DIR", "")).resolve() if os.environ.get("CARBON_JIG_TEMPLATE_DIR") else None
     if not plugin_root or not plugin_root.is_dir():
@@ -186,10 +197,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     rm_path = cjig_dir / "roadmap.json"
     if not rm_path.exists():
         write_json(rm_path, {"products": [], "phases": [], "no_phase": []})
-    for sub in ("specs", "staging", "worktrees", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
+    for sub in ("specs", "staging", "worktrees", "state", "setups", "decisions", "ideas", "workarounds", "deferred", "handoffs"):
         (cjig_dir / sub).mkdir(parents=True, exist_ok=True)
-    (cjig_dir / "staging" / ".gitignore").write_text("*\n!.gitignore\n", encoding="utf-8")
-    ensure_worktrees_gitignore(cjig_dir / "worktrees", top, tracked_init=True)
+    (cjig_dir / "staging" / ".gitignore").write_text(SCOPED_GITIGNORE, encoding="utf-8")
+    init_cfg: dict[str, Any] | None = None
+    if cfg_path.is_file():
+        try:
+            parsed_init_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed_init_cfg, dict):
+                init_cfg = parsed_init_cfg
+        except json.JSONDecodeError:
+            pass
+    ensure_runtime_gitignores(top, init_cfg)
 
     cl = top / "CHANGELOG.md"
     if not cl.exists():
@@ -198,15 +217,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
     if not args.no_hooks:
-        install_git_hooks(top, common)
+        install_git_hooks(main_top, common, top)
     print(f"cjig: initialized {top.name} (trunk={trunk}, risk={args.risk}, archetype={args.archetype})")
     return 0
 
 
 def cmd_install_hooks(_args: argparse.Namespace) -> int:
-    top, _, common = find_git_roots()
-    install_git_hooks(top, common)
-    print(f"cjig: installed git hooks and enabled checkout at {top}")
+    top, main_top, common = find_git_roots()
+    install_git_hooks(main_top, common, top)
+    print(f"cjig: installed git hooks and enabled checkout at {main_top}")
     return 0
 
 
@@ -244,10 +263,9 @@ def cmd_survey(_args: argparse.Namespace) -> int:
     globber_warnings = check_worktree_globber_hazards(top, config)
 
     board_files = [
-        p.relative_to(top).as_posix()
-        for p in top.rglob("*")
-        if p.is_file() and not any(pt.startswith(".") for pt in p.relative_to(top).parts)
-        and (p.name.startswith("sdkconfig") or p.name in {"platformio.ini", "idf_component.yml", "west.yml"} or p.suffix in {".ino", ".overlay"})
+        rel
+        for p, rel in iter_repo_files(top)
+        if p.name.startswith("sdkconfig") or p.name in {"platformio.ini", "idf_component.yml", "west.yml"} or p.suffix in {".ino", ".overlay"}
     ]
     boards = set(systems_doc.get("boards", []))
     board_code_globs: list[str] = []
@@ -360,12 +378,10 @@ def cmd_open(args: argparse.Namespace) -> int:
         pat = re.compile(res_cfg[cname]["pattern"], re.M)
         fglobs = res_cfg[cname]["files"]
         highest = 0
-        for p in main_top.rglob("*"):
-            if p.is_file() and not any(pt.startswith(".") for pt in p.relative_to(main_top).parts):
-                rel = p.relative_to(main_top).as_posix()
-                if matches_any(rel, fglobs):
-                    for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
-                        highest = max(highest, int(m.group(1)))
+        for p, rel in iter_repo_files(main_top):
+            if matches_any(rel, fglobs):
+                for m in pat.finditer(p.read_text(encoding="utf-8", errors="ignore")):
+                    highest = max(highest, int(m.group(1)))
         for ocfg in jobs.values():
             for held_n in ocfg.get("reserved", {}).get(cname, []):
                 highest = max(highest, int(held_n))
@@ -390,7 +406,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     run_git(main_top, *wt_args, check=True)
 
     setup = wt_path / ".cjig" / "scripts" / "setup.sh"
-    if setup.is_file() and (common / "cjig" / "enabled").exists():
+    if setup.is_file() and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(setup)], cwd=str(wt_path), check=False)
 
     jobs_disk = main_top / ".cjig" / "jobs.json"
@@ -515,15 +531,15 @@ def cmd_queue(args: argparse.Namespace) -> int:
                 pass
 
 
-def _latest_review_for_job(common: Path, job: str) -> list[dict[str, Any]]:
-    return [r for r in _read_jsonl(_state_dir(common) / "reviews.jsonl") if r.get("job") == job]
+def _latest_review_for_job(main_top: Path, common: Path, job: str) -> list[dict[str, Any]]:
+    return [r for r in read_state_jsonl(main_top, common, "reviews.jsonl") if r.get("job") == job]
 
 
 def cmd_reviewed(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, systems_doc, _ = load_board(main_top)
     job = args.job or current_branch(top) or "trunk"
-    recs = _latest_review_for_job(common, job)
+    recs = _latest_review_for_job(main_top, common, job)
     bug_specs = [
         p for p in (top / ".cjig" / "specs").glob("*.md")
         if re.search(rf"^Bug-for:\s*{re.escape(job)}\s*$", p.read_text(encoding="utf-8", errors="ignore"), re.M)
@@ -548,7 +564,7 @@ def cmd_reviewed(args: argparse.Namespace) -> int:
         "ran": args.ran,
         "change": bool(args.change),
     }
-    _append_jsonl(_state_dir(common) / "reviews.jsonl", rec)
+    append_state_jsonl(main_top, "reviews.jsonl", rec)
     new_strikes = code_strikes + (1 if args.blocking > 0 else 0)
     print(
         f"cjig: recorded review for '{job}' at {rec['commit'][:8]} (hunk={hunk_hash}): "
@@ -559,15 +575,15 @@ def cmd_reviewed(args: argparse.Namespace) -> int:
 
 
 def cmd_ruled(args: argparse.Namespace) -> int:
-    _, _, common = find_git_roots()
-    recs = _latest_review_for_job(common, args.job)
+    _, main_top, common = find_git_roots()
+    recs = _latest_review_for_job(main_top, common, args.job)
     if not recs:
         die(f"no review recorded for '{args.job}'")
     last = dict(recs[-1])
     last["ts"] = dt.datetime.now(dt.timezone.utc).isoformat()
     last["evidence"] = 0
     last["evidence_cleared"] = args.words
-    _append_jsonl(_state_dir(common) / "reviews.jsonl", last)
+    append_state_jsonl(main_top, "reviews.jsonl", last)
     print(f"cjig: owner ruling cleared evidence gaps on '{args.job}' (no re-review or re-check required)")
     return 0
 
@@ -579,8 +595,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if local_sys.is_file():
         systems_doc = json.loads(local_sys.read_text(encoding="utf-8"))
     flat = flatten_systems(systems_doc)
-    checks_log = _state_dir(common) / "checks.jsonl"
-    prior = _read_jsonl(checks_log)
+    prior = read_state_jsonl(main_top, common, "checks.jsonl")
     passed_hashes = {(r.get("part"), r.get("input_hash")) for r in prior if r.get("passed")}
 
     if top.resolve() == main_top.resolve() and jobs:
@@ -603,6 +618,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 2
 
     check_sh = top / ".cjig" / "scripts" / "check.sh"
+    if check_sh.is_file() and (is_enabled_file_tracked(top) or is_enabled_file_tracked(main_top)):
+        die(
+            "refusing to run .cjig/scripts/check.sh: '.cjig/state/enabled' is tracked in git "
+            "(untrusted force-tracked opt-in marker)"
+        )
     reused: list[str] = []
     to_run: list[tuple[str, str]] = []
     for sname in target_systems:
@@ -632,12 +652,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     sha = head_sha(top)
     for sname, ih in to_run:
-        _append_jsonl(checks_log, {
+        append_state_jsonl(main_top, "checks.jsonl", {
             "ts": now, "commit": sha, "part": sname, "input_hash": ih,
             "passed": rc == 0, "seconds": elapsed,
         })
     if args.full and not to_run:
-        _append_jsonl(checks_log, {
+        append_state_jsonl(main_top, "checks.jsonl", {
             "ts": now, "commit": sha, "part": "__full__", "input_hash": compute_code_hunk_hash(top, trunk, systems_doc),
             "passed": rc == 0, "seconds": elapsed,
         })
@@ -702,7 +722,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         die("specify --spec <path> (no open job spec found for current branch)")
 
     hunk_hash = compute_code_hunk_hash(top, trunk, systems_doc)
-    recs = _latest_review_for_job(common, job)
+    recs = _latest_review_for_job(main_top, common, job)
     empty_hash = compute_code_hunk_hash(main_top, trunk, systems_doc)
     if hunk_hash != empty_hash:
         matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
@@ -904,10 +924,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
             (main_top / spec_rel).unlink()
 
     setup = main_top / ".cjig" / "scripts" / "setup.sh"
-    if setup.is_file() and (common / "cjig" / "enabled").exists():
+    if setup.is_file() and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(setup)], cwd=str(main_top), check=False)
     derive = main_top / ".cjig" / "scripts" / "derive.sh"
-    if derive.is_file() and config.get("derived_files") and (common / "cjig" / "enabled").exists():
+    if derive.is_file() and config.get("derived_files") and is_checkout_enabled(main_top, common):
         subprocess.run(["bash", str(derive)], cwd=str(main_top), check=True)
 
     run_git(main_top, "add", "-A", check=True)
@@ -940,13 +960,13 @@ def cmd_status(_args: argparse.Namespace) -> int:
         print("  No open jobs.")
     else:
         for jname, jcfg in jobs.items():
-            recs = _latest_review_for_job(common, jname)
+            recs = _latest_review_for_job(main_top, common, jname)
             strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
             wt = job_worktree_path(main_top, common, jname, jobs, config)
             print(f"  - {jname}: state={jcfg.get('state')} | spec={jcfg.get('spec')} | strikes={strikes} | wt={wt}")
 
     inbound, stg_errs = collect_inbound_staged(main_top)
-    triage = load_triage(common)
+    triage = load_triage(main_top, common)
     if inbound or stg_errs:
         fb_count = sum(1 for it in inbound if it["kind"] == "feedback")
         concluded_count = sum(
@@ -965,7 +985,7 @@ def cmd_next(args: argparse.Namespace) -> int:
 
     if not args.job and top.resolve() == main_top.resolve():
         inbound, _ = collect_inbound_staged(main_top)
-        triage = load_triage(common)
+        triage = load_triage(main_top, common)
         fb_untriaged = [
             it for it in inbound
             if it["kind"] == "feedback" and triage.get(it["name"], {}).get("call") != "concluded"
@@ -998,7 +1018,7 @@ def cmd_next(args: argparse.Namespace) -> int:
             wt = job_worktree_path(main_top, common, jname, jobs, config)
             repo = wt if wt.is_dir() else top
             hunk_hash = compute_code_hunk_hash(repo, trunk, systems_doc)
-            recs = _latest_review_for_job(common, jname)
+            recs = _latest_review_for_job(main_top, common, jname)
             strikes = sum(1 for r in recs if int(r.get("blocking", 0)) > 0)
             matching = [r for r in recs if r.get("hunk_hash") == hunk_hash]
             note = _newest_handoff_note(repo, jname)

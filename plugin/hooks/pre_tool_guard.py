@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from _common import is_checkout_enabled, resolve_main_top
+
 
 def in_enabled_cjig_repo(payload: dict) -> bool:
     for raw in [payload.get("cwd"), *(payload.get("workspacePaths") or [])]:
@@ -20,11 +22,20 @@ def in_enabled_cjig_repo(payload: dict) -> bool:
         p = Path(raw)
         if not p.is_dir():
             continue
-        common = subprocess.run(
+        top_p = subprocess.run(
+            ["git", "-C", str(p), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True,
+        )
+        common_p = subprocess.run(
             ["git", "-C", str(p), "rev-parse", "--path-format=absolute", "--git-common-dir"],
             capture_output=True, text=True,
         )
-        if common.returncode == 0 and (Path(common.stdout.strip()) / "cjig" / "enabled").is_file():
+        if top_p.returncode != 0 or common_p.returncode != 0:
+            continue
+        top = Path(top_p.stdout.strip()).resolve()
+        common = Path(common_p.stdout.strip()).resolve()
+        main_top = resolve_main_top(top, common)
+        if is_checkout_enabled(main_top, common, top):
             return True
     return False
 

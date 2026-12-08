@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable
 
-from .core import CjigError, die, find_git_roots, git_show_text, load_board, loads_strict_json, run_git, write_json
+from .core import CjigError, die, find_git_roots, git_show_text, load_board, loads_strict_json, run_git, state_dir, write_json
 from .repos_staging import collect_inbound_staged, extract_spec_headers, feedback_dir, read_staged
 
 TOP_ROADMAP_KEYS = {"products", "phases", "no_phase"}
@@ -1313,20 +1313,29 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
     top, main_top, common = find_git_roots()
     trunk, _, _, jobs = load_board(main_top)
     rm_fp = main_top / ".cjig" / "roadmap.json"
-    draft_fp = common / "cjig" / "roadmap-draft.json"
+    new_draft_fp = state_dir(main_top, create=False) / "roadmap-draft.json"
+    legacy_draft_fp = common / "cjig" / "roadmap-draft.json"
 
     if args.draft:
         if top.resolve() != main_top.resolve():
             die("run 'cjig roadmap --draft' on trunk")
         raw_doc, _ = load_roadmap_from_disk(main_top, validate_docs=False)
-        write_json(draft_fp, raw_doc)
-        print(str(draft_fp))
+        draft_out = state_dir(main_top, create=True) / "roadmap-draft.json"
+        write_json(draft_out, raw_doc)
+        print(str(draft_out))
         return 0
 
     if args.edit:
         if top.resolve() != main_top.resolve():
             die("run 'cjig roadmap --edit' on trunk")
-        src_fp = Path(args.file).expanduser().resolve() if args.file else draft_fp
+        if args.file:
+            src_fp = Path(args.file).expanduser().resolve()
+        elif new_draft_fp.is_file():
+            src_fp = new_draft_fp
+        elif legacy_draft_fp.is_file():
+            src_fp = legacy_draft_fp
+        else:
+            src_fp = new_draft_fp
         if not src_fp.is_file():
             die(f"roadmap draft file not found: {src_fp} (run 'cjig roadmap --draft' first)")
         new_doc = loads_strict_json(src_fp.read_text(encoding="utf-8"), str(src_fp))
@@ -1347,8 +1356,8 @@ def cmd_roadmap(args: argparse.Namespace) -> int:
                             die(f"cannot drop scope '{dsc}': still cited by .cjig/handoffs/{hp.name}")
         write_json(rm_fp, new_doc)
         _sync_held_files_on_disk(main_top, new_parsed)
-        if src_fp == draft_fp:
-            draft_fp.unlink(missing_ok=True)
+        if not args.file and src_fp in {new_draft_fp, legacy_draft_fp}:
+            src_fp.unlink(missing_ok=True)
         print("cjig: validated and applied .cjig/roadmap.json")
         return 0
 

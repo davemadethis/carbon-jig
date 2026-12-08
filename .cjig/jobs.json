@@ -10,7 +10,9 @@
       "docs/**",
       "tests/smoke.py"
     ],
-    "shares": [],
+    "shares": [
+      ".cjig/specs/runtime-under-dot-cjig.md"
+    ],
     "after": [],
     "reserved": {}
   }
